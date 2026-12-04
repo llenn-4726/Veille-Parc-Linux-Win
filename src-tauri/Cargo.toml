@@ -1,0 +1,19 @@
+[package]
+name = "veille-parc"
+version = "0.2.0"
+description = "Tableau de bord de supervision du parc informatique"
+authors = ["Veille-Parc"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.37"
+network-interface = "2.0.5"
+default-net = "0.22"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }
