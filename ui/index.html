@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f4f6fa" />
+    <title>Veille-Parc · Admin</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app-layout">
+      <aside class="sidebar">
+        <div class="brand"><div class="brand-mark">V</div><div><strong>Veille-Parc</strong><small>CONSOLE ADMIN</small></div></div>
+        <div class="nav-label">ESPACE DE TRAVAIL</div>
+        <nav class="nav-menu" aria-label="Menu principal">
+          <button class="nav-item active" data-view="overview"><span>▦</span>Vue d’ensemble</button>
+          <button class="nav-item" data-view="devices"><span>▣</span>Ordinateurs <b id="menuDeviceCount">1</b></button>
+          <button class="nav-item" data-view="alerts"><span>♧</span>Alertes <b id="menuAlertCount" class="alert-count">0</b></button>
+          <button class="nav-item" data-view="pairing"><span>⌘</span>Associer un client</button>
+        </nav>
+        <div class="sidebar-footer"><div class="connection-dot"></div><span>Serveur local actif</span><small>TCP · 38741</small></div>
+      </aside>
+      <main class="main-area">
+        <header class="topbar"><div><div class="eyebrow">LYCÉE SAINTE LOUISE DE MARILLAC</div><h1 id="pageTitle">Vue d’ensemble</h1></div><div class="top-status"><span></span>SUPERVISION ACTIVE</div></header>
+        <div id="error" class="error" hidden></div>
+        <section class="view active" id="view-overview">
+          <div class="welcome"><div><h2>Bonjour 👋</h2><p>État actuel des ordinateurs supervisés.</p></div><div class="updated" id="updated">Actualisation…</div></div>
+          <div class="stats">
+            <article class="stat"><div class="stat-top"><span class="stat-icon blue-bg">▣</span><span class="stat-label">ORDINATEURS SUIVIS</span></div><div class="stat-value" id="total">—</div><div class="stat-note">Ce PC et les clients associés</div></article>
+            <article class="stat"><div class="stat-top"><span class="stat-icon green-bg">✓</span><span class="stat-label">EN LIGNE</span></div><div class="stat-value green" id="online">—</div><div class="stat-note">Rapport récent reçu</div></article>
+            <article class="stat"><div class="stat-top"><span class="stat-icon red-bg">!</span><span class="stat-label">HORS LIGNE / ALERTES</span></div><div class="stat-value red" id="offline">—</div><div class="stat-note">À vérifier</div></article>
+          </div>
+          <div class="section-heading"><div><h2>Ordinateurs</h2><p>Une fiche par machine ; clique pour les détails.</p></div><button class="link-button" data-goto="devices">Voir tout →</button></div>
+          <div class="device-grid" id="overviewDevices"></div>
+          <div class="section-heading alerts-heading"><div><h2>Alertes récentes</h2><p>Déconnexions détectées.</p></div><button class="link-button" data-goto="alerts">Toutes les alertes →</button></div>
+          <div class="alert-list" id="overviewAlerts"></div>
+        </section>
+        <section class="view" id="view-devices">
+          <div class="view-intro"><div><h2>Parc informatique</h2><p>Les ordinateurs clients apparaissent après leur association.</p></div><input id="search" type="search" placeholder="Rechercher un ordinateur…" aria-label="Rechercher un ordinateur" /></div>
+          <div class="device-grid" id="allDevices"></div>
+        </section>
+        <section class="view" id="view-alerts">
+          <div class="view-intro"><div><h2>Centre d’alertes</h2><p>Déconnexion du réseau local ou client silencieux.</p></div></div>
+          <div class="alert-list full-alert-list" id="allAlerts"></div>
+        </section>
+        <section class="view" id="view-pairing">
+          <div class="view-intro"><div><h2>Associer un client Linux</h2><p>Utilise ces informations dans la fenêtre du client Veille-Parc.</p></div></div>
+          <div class="pairing-card"><div class="pairing-step"><span>1</span><div><h3>Adresse IP de ce serveur</h3><p>Choisis l’adresse du réseau local partagé avec le PC client.</p><div id="serverAddresses" class="address-list">Recherche…</div></div></div><div class="pairing-step"><span>2</span><div><h3>Code d’association</h3><p>Garde ce code privé ; le client en a besoin pour envoyer ses mesures.</p><div class="token-row"><code id="token">Chargement…</code><button id="copyToken" type="button">Copier le code</button></div></div></div><div class="pairing-step"><span>3</span><div><h3>Autoriser le port sur le pare-feu</h3><p>Sur le serveur, autorise TCP 38741 uniquement sur le réseau local de confiance. Le client transmet ses mesures toutes les 5 secondes.</p></div></div></div>
+          <div class="security-note"><strong>Réseau local uniquement</strong><p>Les rapports utilisent HTTP avec le code d’association. N’expose pas le port 38741 à Internet ou à un réseau public.</p></div>
+        </section>
+        <footer>Veille-Parc · Prototype de supervision · actualisation toutes les 4 secondes</footer>
+      </main>
+    </div>
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>
