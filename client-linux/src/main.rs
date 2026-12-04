@@ -1,0 +1,161 @@
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+use serde::Serialize;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+use sysinfo::{Disks, System};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskInfo { name: String, mount_point: String, total_bytes: u64, used_bytes: u64, percent: u8 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkInfo { connected: bool, interfaces: Vec<NetworkAddress> }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkAddress { name: String, ip: String, netmask: String, mac: String }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalMetrics {
+    host_name: String, os_name: String, cpu_percent: u8, cpu_count: usize,
+    ram_total_bytes: u64, ram_used_bytes: u64, ram_percent: u8,
+    uptime_seconds: u64, disks: Vec<DiskInfo>, network: NetworkInfo,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Report { device_id: String, metrics: LocalMetrics }
+struct Config { server_ip: String, token: String, port: u16 }
+
+fn percent(used: u64, total: u64) -> u8 {
+    if total == 0 { 0 } else { ((used as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8 }
+}
+fn collect(system: &mut System) -> LocalMetrics {
+    system.refresh_cpu_usage(); system.refresh_memory();
+    let ram_total_bytes = system.total_memory(); let ram_used_bytes = system.used_memory();
+    let disks = Disks::new_with_refreshed_list().iter().map(|disk| {
+        let total_bytes = disk.total_space(); let used_bytes = total_bytes.saturating_sub(disk.available_space());
+        DiskInfo { name: disk.name().to_string_lossy().into_owned(), mount_point: disk.mount_point().to_string_lossy().into_owned(), total_bytes, used_bytes, percent: percent(used_bytes,total_bytes) }
+    }).collect();
+    let interfaces = NetworkInterface::show().unwrap_or_default().into_iter().filter(|interface| !interface.internal).flat_map(|interface| {
+        let mac = interface.mac_addr.unwrap_or_else(|| "Indisponible".into());
+        interface.addr.into_iter().filter_map(move |addr| {
+            let ip = addr.ip(); if ip.is_loopback() || ip.is_unspecified() { return None; }
+            Some(NetworkAddress { name: interface.name.clone(), ip: ip.to_string(), netmask: addr.netmask().map(|mask|mask.to_string()).unwrap_or_else(||"Indisponible".into()), mac: mac.clone() })
+        })
+    }).collect::<Vec<_>>();
+    let connected = default_net::get_default_interface().map(|interface| interface.is_up() && interface.gateway.is_some()).unwrap_or(false);
+    LocalMetrics {
+        host_name: System::host_name().unwrap_or_else(||"PC Linux".into()),
+        os_name: System::long_os_version().or_else(System::name).unwrap_or_else(||"Linux".into()),
+        cpu_percent: system.global_cpu_usage().round().clamp(0.0,100.0) as u8, cpu_count: system.cpus().len(),
+        ram_total_bytes, ram_used_bytes, ram_percent: percent(ram_used_bytes,ram_total_bytes), uptime_seconds: System::uptime(), disks,
+        network: NetworkInfo { connected, interfaces },
+    }
+}
+fn install_executable()->Result<PathBuf,String>{
+    let home=std::env::var_os("HOME").ok_or("Dossier personnel introuvable")?;
+    let bin=PathBuf::from(home).join(".local/bin"); std::fs::create_dir_all(&bin).map_err(|e|e.to_string())?;
+    let target=bin.join("veille-parc-client");
+    let current=std::env::current_exe().map_err(|e|e.to_string())?;
+    if current!=target { std::fs::copy(&current,&target).map_err(|e|e.to_string())?; }
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let mut permissions=std::fs::metadata(&target).map_err(|e|e.to_string())?.permissions(); permissions.set_mode(0o755); std::fs::set_permissions(&target,permissions).map_err(|e|e.to_string())?; }
+    Ok(target)
+}
+fn load_config(path:&PathBuf) -> Result<Config,String> {
+    let contents=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
+    let mut ip=String::new(); let mut token=String::new(); let mut port=38741;
+    for line in contents.lines().map(str::trim).filter(|line|!line.is_empty()&&!line.starts_with('#')) {
+        if let Some((key,value))=line.split_once('=') { match key.trim() { "server_ip"=>ip=value.trim().to_owned(),"token"=>token=value.trim().to_owned(),"port"=>port=value.trim().parse().map_err(|_|"Port invalide".to_owned())?,_=>{} } }
+    }
+    validate_config(Config{server_ip:ip,token,port})
+}
+fn validate_config(config:Config)->Result<Config,String>{
+    config.server_ip.parse::<std::net::Ipv4Addr>().map_err(|_|"Entre l’adresse IPv4 locale de l’ordinateur admin.".to_owned())?;
+    if config.token.trim().len()<16{return Err("Le code d’association semble incomplet.".into())}
+    if config.port==0{return Err("Le port doit être compris entre 1 et 65535.".into())}
+    Ok(config)
+}
+fn configure_gui(path:&PathBuf)->Result<Config,String>{
+    gtk::init().map_err(|_|"Impossible d’ouvrir l’interface graphique GTK.".to_owned())?;
+    use gtk::prelude::*;
+    let previous=load_config(path).ok();
+    let window=gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title("Configurer Veille-Parc Client"); window.set_default_size(480,300); window.set_position(gtk::WindowPosition::Center);
+    let outer=gtk::Box::new(gtk::Orientation::Vertical,12); outer.set_margin_top(24); outer.set_margin_bottom(24); outer.set_margin_start(26); outer.set_margin_end(26);
+    let title=gtk::Label::new(None); title.set_markup("<span size='large' weight='bold'>Associer cet ordinateur à Veille-Parc</span>"); title.set_xalign(0.0); outer.pack_start(&title,false,false,0);
+    let help=gtk::Label::new(Some("Saisis l’adresse IPv4 du PC admin et le code affiché dans sa fenêtre Veille-Parc.")); help.set_line_wrap(true); help.set_xalign(0.0); outer.pack_start(&help,false,false,0);
+    let grid=gtk::Grid::new(); grid.set_row_spacing(10); grid.set_column_spacing(12);
+    let ip_label=gtk::Label::new(Some("Adresse IP admin")); ip_label.set_xalign(0.0); let ip_entry=gtk::Entry::new(); ip_entry.set_placeholder_text(Some("ex. 192.168.10.91"));
+    let token_label=gtk::Label::new(Some("Code d’association")); token_label.set_xalign(0.0); let token_entry=gtk::Entry::new(); token_entry.set_visibility(false); token_entry.set_placeholder_text(Some("Code affiché sur le PC admin"));
+    if let Some(config)=previous { ip_entry.set_text(&config.server_ip); token_entry.set_text(&config.token); }
+    grid.attach(&ip_label,0,0,1,1); grid.attach(&ip_entry,1,0,1,1); grid.attach(&token_label,0,1,1,1); grid.attach(&token_entry,1,1,1,1); outer.pack_start(&grid,false,false,0);
+    let status=gtk::Label::new(Some("Le port TCP 38741 doit être autorisé entre les deux PC.")); status.set_xalign(0.0); status.set_line_wrap(true); outer.pack_start(&status,false,false,0);
+    let buttons=gtk::Box::new(gtk::Orientation::Horizontal,8); buttons.set_halign(gtk::Align::End);
+    let cancel=gtk::Button::with_label("Annuler"); let save=gtk::Button::with_label("Enregistrer et démarrer"); buttons.pack_start(&cancel,false,false,0); buttons.pack_start(&save,false,false,0); outer.pack_start(&buttons,false,false,0);
+    window.add(&outer); let result:Rc<RefCell<Option<Config>>>=Rc::new(RefCell::new(None));
+    {let result=result.clone();let ip=ip_entry.clone();let token=token_entry.clone();let status=status.clone();save.connect_clicked(move |_|{
+      match validate_config(Config{server_ip:ip.text().to_string(),token:token.text().to_string(),port:38741}){
+        Ok(config)=>{*result.borrow_mut()=Some(config);status.set_text("Configuration enregistrée. Démarrage du client…");gtk::main_quit();},
+        Err(error)=>status.set_text(&error),
+      }
+    });}
+    cancel.connect_clicked(|_|gtk::main_quit()); window.connect_delete_event(|_,_|{gtk::main_quit();gtk::glib::Propagation::Proceed}); window.show_all(); gtk::main();
+    let saved=result.borrow_mut().take();
+    saved.ok_or_else(||"Configuration annulée.".into())
+}
+fn send_report(ip:&str,port:u16,token:&str,report:&Report)->Result<(),String>{
+    let address=format!("{ip}:{port}").to_socket_addrs().map_err(|e|e.to_string())?.next().ok_or("Adresse serveur invalide")?;
+    let mut stream=TcpStream::connect_timeout(&address,Duration::from_secs(3)).map_err(|e|e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok(); stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    let body=serde_json::to_vec(report).map_err(|e|e.to_string())?;
+    write!(stream,"POST /api/report HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).map_err(|e|e.to_string())?;
+    stream.write_all(&body).map_err(|e|e.to_string())?;
+    let mut response=String::new(); stream.read_to_string(&mut response).map_err(|e|e.to_string())?;
+    if response.starts_with("HTTP/1.1 200")||response.starts_with("HTTP/1.0 200"){Ok(())}else{Err(response.lines().next().unwrap_or("Erreur serveur").into())}
+}
+fn install_autostart(executable:&PathBuf)->Result<(),String>{
+    let home=std::env::var_os("HOME").ok_or("Dossier personnel introuvable")?;
+    let dir=PathBuf::from(home).join(".config/autostart");
+    std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+    let path=executable.to_string_lossy().replace('\\',"\\\\").replace('"',"\\\"").replace('%',"%%");
+    let entry=format!("[Desktop Entry]\nType=Application\nName=Veille-Parc Client\nComment=Envoi des mesures système à Veille-Parc\nExec=\"{path}\" --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+    std::fs::write(dir.join("veille-parc-client.desktop"),entry).map_err(|e|e.to_string())
+}
+fn start_background(executable:&PathBuf)->Result<(),String>{
+    std::process::Command::new(executable).arg("--background").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_|()).map_err(|e|e.to_string())
+}
+fn run_agent(config:Config){
+    let Config{server_ip,token,port}=config;
+    let mut system=System::new_all(); std::thread::sleep(Duration::from_millis(250));
+    let device_id=System::host_name().unwrap_or_else(||"linux-client".into());
+    let server_addr:Option<SocketAddr>=format!("{server_ip}:{port}").to_socket_addrs().ok().and_then(|mut values|values.next());
+    if server_addr.is_none(){eprintln!("Adresse admin invalide");std::process::exit(2)}
+    println!("Client Veille-Parc actif pour {} → {}:{}",device_id,server_ip,port);
+    loop {
+        let report=Report{device_id:device_id.clone(),metrics:collect(&mut system)};
+        match send_report(&server_ip,port,&token,&report){Ok(())=>println!("Mesures envoyées · CPU {}% · RAM {}%",report.metrics.cpu_percent,report.metrics.ram_percent),Err(error)=>eprintln!("Admin injoignable ({error}); nouvel essai dans 5 s")}
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+fn main(){
+    let args:Vec<String>=std::env::args().collect();
+    let executable=install_executable().unwrap_or_else(|error|{eprintln!("Impossible d’installer le client : {error}");std::process::exit(2)});
+    let config_path=executable.parent().unwrap().join("client.conf");
+    let ready_marker=executable.parent().unwrap().join(".veille-parc-client-ready");
+    if args.iter().any(|arg|arg=="--background") {
+        let config=load_config(&config_path).unwrap_or_else(|error|{eprintln!("Configuration invalide : {error}");std::process::exit(2)});
+        run_agent(config); return;
+    }
+    if args.iter().any(|arg|arg=="--configure")||!ready_marker.exists(){
+        let config=configure_gui(&config_path).unwrap_or_else(|error|{eprintln!("Configuration annulée : {error}");std::process::exit(2)});
+        let contents=format!("server_ip={}\ntoken={}\nport={}\n",config.server_ip,config.token,config.port);
+        if let Err(error)=std::fs::write(&config_path,contents).and_then(|_|std::fs::write(&ready_marker,"ok")){eprintln!("Impossible d’enregistrer la configuration : {error}");std::process::exit(2)}
+        if let Err(error)=install_autostart(&executable){eprintln!("Configuration enregistrée, mais démarrage automatique indisponible : {error}");}
+        if let Err(error)=start_background(&executable){eprintln!("Configuration enregistrée, mais démarrage du client impossible : {error}");std::process::exit(2)}
+        return;
+    }
+    if let Err(error)=start_background(&executable){eprintln!("Démarrage du client impossible : {error}");std::process::exit(2)}
+}
