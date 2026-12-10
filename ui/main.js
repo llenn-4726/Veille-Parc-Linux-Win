@@ -8,6 +8,10 @@ let clients = [];
 let incidents = [];
 let auditEvents = [];
 let aggregates = [];
+// Historique CPU/RAM pour le mini-graphique : le PC admin est échantillonné ici, les clients côté Rust.
+const HISTORY_SECONDS = 30 * 60;
+const localHistory = [];
+const histories = new Map();
 const bytes = (value) => {
   if (!value) return '0 o';
   const units = ['o', 'Ko', 'Mo', 'Go', 'To'];
@@ -20,7 +24,7 @@ const uptime = (seconds) => {
 };
 const percentBar = (label, value, color) => `<div><div class="metric-label">${label}</div><div class="metric-value">${value}%</div><div class="track"><div class="fill" style="--bar:${color};width:${value}%"></div></div></div>`;
 const percentPair = (p95, p99) => `${p95}% / ${p99}%`;
-const utcDate = (seconds) => `${new Date(seconds * 1000).toLocaleString('fr-FR', { timeZone: 'UTC' })} UTC`;
+const localDate = (seconds) => new Date(seconds * 1000).toLocaleString('fr-FR');
 const duration = (seconds) => `${Math.floor(seconds / 60)} min`;
 
 function allDevices() {
@@ -29,6 +33,15 @@ function allDevices() {
 }
 function diskMain(metrics) {
   return metrics.disks.find((disk) => disk.mountPoint === '/') || metrics.disks[0] || { percent: 0, usedBytes: 0, totalBytes: 0, mountPoint: 'Aucun volume détecté' };
+}
+function sparkline(points) {
+  if (!points || points.length < 2) return '<div class="history-empty">Historique disponible après quelques rapports.</div>';
+  const first = points[0].timestamp, span = Math.max(1, points[points.length - 1].timestamp - first);
+  const line = (key) => points.map((point) => `${(((point.timestamp - first) / span) * 300).toFixed(1)},${(60 - (point[key] / 100) * 58 - 1).toFixed(1)}`).join(' ');
+  const minutes = Math.max(1, Math.round(span / 60));
+  return `<svg class="history-chart" viewBox="0 0 300 60" preserveAspectRatio="none" role="img" aria-label="CPU et RAM sur ${minutes} min">
+    <line x1="0" y1="30" x2="300" y2="30" class="history-grid" /><polyline points="${line('cpuPercent')}" class="history-cpu" /><polyline points="${line('ramPercent')}" class="history-ram" /></svg>
+    <div class="history-legend"><span class="legend-cpu">CPU</span><span class="legend-ram">RAM</span><span>${minutes} dernière${minutes > 1 ? 's' : ''} minute${minutes > 1 ? 's' : ''} · pic par point</span></div>`;
 }
 function deviceCard(device) {
   const { metrics } = device;
@@ -45,7 +58,7 @@ function deviceCard(device) {
     </div>
     <div class="metrics">${percentBar('PROCESSEUR',metrics.cpuPercent,'#438be0')}${percentBar('MÉMOIRE RAM',metrics.ramPercent,'#7b68c9')}${percentBar('DISQUE PRINCIPAL',disk.percent,'#e4a33b')}</div>
     <div class="volume-summary">${metrics.disks.length} volume${metrics.disks.length===1?'':'s'} · ${bytes(disk.totalBytes-disk.usedBytes)} libres sur ${escapeHtml(disk.mountPoint || disk.name)}</div>
-    ${isExpanded ? `<div class="device-details"><div class="details-title">STOCKAGE</div>${drives}<div class="details-title" style="margin-top:16px">RÉSEAU</div><div class="network-details">${network}</div>${!device.local && !device.online ? `<div class="details-actions"><button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">Retirer ce poste de la liste</button></div>` : ''}</div>` : ''}
+    ${isExpanded ? `<div class="device-details"><div class="details-title">ACTIVITÉ RÉCENTE</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">STOCKAGE</div>${drives}<div class="details-title" style="margin-top:16px">RÉSEAU</div><div class="network-details">${network}</div>${!device.local && !device.online ? `<div class="details-actions"><button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">Retirer ce poste de la liste</button></div>` : ''}</div>` : ''}
   </article>`;
 }
 function alerts() {
@@ -66,21 +79,32 @@ function render() {
   $('#updated').textContent=`Actualisé à ${new Date().toLocaleTimeString('fr-FR')}`;
   $('#overviewDevices').innerHTML=devices.slice(0,2).map(deviceCard).join('')||'<div class="empty-state">Lecture du PC admin…</div>';
   const query=($('#search')?.value||'').trim().toLocaleLowerCase('fr');
-  const visible=devices.filter((device)=>!query||device.metrics.hostName.toLocaleLowerCase('fr').includes(query));
+  const matches=(device)=>[device.metrics.hostName,device.sourceIp||'',...device.metrics.network.interfaces.map((entry)=>entry.ip)].some((value)=>value.toLocaleLowerCase('fr').includes(query));
+  const visible=devices.filter((device)=>!query||matches(device));
   $('#allDevices').innerHTML=visible.map(deviceCard).join('')||'<div class="empty-state">Aucun ordinateur ne correspond à la recherche.</div>';
   renderAlerts($('#overviewAlerts')); renderAlerts($('#allAlerts'));
   const addresses=(localMetrics?.network.interfaces||[]).filter((entry)=>/^\d{1,3}(\.\d{1,3}){3}$/.test(entry.ip));
   $('#serverAddresses').innerHTML=addresses.length?addresses.map((entry)=>`<span class="address-chip">${escapeHtml(entry.name)} · ${escapeHtml(entry.ip)}</span>`).join(''):'<span class="address-chip">Adresse IPv4 indisponible</span>';
 }
-async function refreshLocal(){try{localMetrics=await invoke('get_local_metrics');$('#error').hidden=true;render();}catch(error){$('#error').textContent=`Lecture du PC admin impossible : ${error}`;$('#error').hidden=false;}}
-async function refreshClients(){try{clients=await invoke('get_clients');incidents=await invoke('get_active_incidents');render();}catch(error){$('#error').textContent=`Lecture des clients impossible : ${error}`;$('#error').hidden=false;}}
+function recordLocalHistory(metrics){
+  const now=Math.floor(Date.now()/1000);
+  localHistory.push({timestamp:now,cpuPercent:metrics.cpuPercent,ramPercent:metrics.ramPercent});
+  while(localHistory.length&&localHistory[0].timestamp<now-HISTORY_SECONDS)localHistory.shift();
+}
+async function refreshHistories(){
+  const ids=[...expanded].filter((id)=>id!=='local'&&clients.some((client)=>client.deviceId===id));
+  for(const id of [...histories.keys()])if(!ids.includes(id))histories.delete(id);
+  await Promise.all(ids.map(async(id)=>{try{histories.set(id,await invoke('get_device_history',{deviceId:id,minutes:30}));}catch{histories.delete(id);}}));
+}
+async function refreshLocal(){try{localMetrics=await invoke('get_local_metrics');recordLocalHistory(localMetrics);$('#error').hidden=true;render();}catch(error){$('#error').textContent=`Lecture du PC admin impossible : ${error}`;$('#error').hidden=false;}}
+async function refreshClients(){try{clients=await invoke('get_clients');incidents=await invoke('get_active_incidents');await refreshHistories();render();}catch(error){$('#error').textContent=`Lecture des clients impossible : ${error}`;$('#error').hidden=false;}}
 async function loadToken(){try{$('#token').textContent=await invoke('get_pairing_token');}catch{$('#token').textContent='Indisponible';}}
 
 const eventLabels={client_connected:'Connexion du poste',client_disconnected:'Déconnexion du poste',pairing_auth_failed:'Échec du code',pairing_auth_anomaly:'Échecs répétés',client_forgotten:'Poste retiré',performance_alert:'Alerte performance',performance_resolved:'Incident résolu',notification_sent:'Notification envoyée',notification_failed:'Échec de notification'};
 async function refreshAudit(){
   try {
     auditEvents=await invoke('get_audit_events',{limit:500});
-    $('#auditRows').innerHTML=auditEvents.length?auditEvents.map((event)=>`<tr><td>${escapeHtml(utcDate(event.timestamp))}</td><td><span class="event-pill ${event.eventType.includes('failed')||event.eventType.includes('anomaly')?'event-danger':''}">${escapeHtml(eventLabels[event.eventType]||event.eventType)}</span></td><td>${escapeHtml(event.deviceName||event.deviceId||'—')}</td><td>${escapeHtml(event.sourceIp||'—')}</td><td>${escapeHtml(event.details)}</td></tr>`).join(''):'<tr><td colspan="5" class="table-empty">Aucun événement enregistré pour le moment.</td></tr>';
+    $('#auditRows').innerHTML=auditEvents.length?auditEvents.map((event)=>`<tr><td>${escapeHtml(localDate(event.timestamp))}</td><td><span class="event-pill ${event.eventType.includes('failed')||event.eventType.includes('anomaly')?'event-danger':''}">${escapeHtml(eventLabels[event.eventType]||event.eventType)}</span></td><td>${escapeHtml(event.deviceName||event.deviceId||'—')}</td><td>${escapeHtml(event.sourceIp||'—')}</td><td>${escapeHtml(event.details)}</td></tr>`).join(''):'<tr><td colspan="5" class="table-empty">Aucun événement enregistré pour le moment.</td></tr>';
   } catch(error) { $('#auditRows').innerHTML=`<tr><td colspan="5" class="table-empty">Journal indisponible : ${escapeHtml(error)}</td></tr>`; }
 }
 async function refreshPerformance(){
@@ -93,9 +117,9 @@ async function refreshPerformance(){
     $('#apiErrors').textContent=`${server.errorRatePercent.toLocaleString('fr-FR',{maximumFractionDigits:2})} %`;
     $('#apiErrorCounts').textContent=`4xx ${server.http4xx} · 5xx ${server.http5xx}`;
     $('#performanceRows').innerHTML=devices.length?devices.map((item)=>`<tr><td><b>${escapeHtml(item.hostName)}</b><small class="table-sub">${escapeHtml(item.deviceId)}</small></td><td>${escapeHtml(item.appVersion)}</td><td>${percentPair(item.cpuP95,item.cpuP99)}</td><td>${percentPair(item.ramP95,item.ramP99)}</td><td>${percentPair(item.diskP95,item.diskP99)}</td><td>${item.ingestMsP95} / ${item.ingestMsP99} ms</td><td>${item.sampleCount}</td></tr>`).join(''):'<tr><td colspan="7" class="table-empty">Aucune mesure reçue dans les cinq dernières minutes.</td></tr>';
-    $('#aggregateRows').innerHTML=aggregates.length?aggregates.map((item)=>`<tr><td>${escapeHtml(utcDate(item.bucketStart))}</td><td>${escapeHtml(item.hostName)}</td><td>${percentPair(item.cpuP95,item.cpuP99)}</td><td>${percentPair(item.ramP95,item.ramP99)}</td><td>${percentPair(item.diskP95,item.diskP99)}</td><td>${item.sampleCount}</td></tr>`).join(''):'<tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr>';
-    $('#serverAggregateRows').innerHTML=serverHistory.length?serverHistory.map((item)=>`<tr><td>${escapeHtml(utcDate(item.bucketStart))}</td><td><code>${escapeHtml(item.route)}</code></td><td>${item.requestCount}</td><td>${item.http4xx} / ${item.http5xx}</td><td>${item.errorRatePercent.toLocaleString('fr-FR',{maximumFractionDigits:2})} %</td><td>${item.latencyP95Ms} / ${item.latencyP99Ms} ms</td></tr>`).join(''):'<tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr>';
-    $('#recentRequestRows').innerHTML=recentRequests.length?recentRequests.map((item)=>`<tr><td>${escapeHtml(utcDate(item.timestamp))}</td><td><code>${escapeHtml(item.route)}</code></td><td><span class="event-pill ${item.status>=400?'event-danger':''}">${item.status}</span></td><td>${item.latencyMs} ms</td><td><code>${escapeHtml(item.traceId)}</code></td></tr>`).join(''):'<tr><td colspan="5" class="table-empty">Aucune requête récente.</td></tr>';
+    $('#aggregateRows').innerHTML=aggregates.length?aggregates.map((item)=>`<tr><td>${escapeHtml(localDate(item.bucketStart))}</td><td>${escapeHtml(item.hostName)}</td><td>${percentPair(item.cpuP95,item.cpuP99)}</td><td>${percentPair(item.ramP95,item.ramP99)}</td><td>${percentPair(item.diskP95,item.diskP99)}</td><td>${item.sampleCount}</td></tr>`).join(''):'<tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr>';
+    $('#serverAggregateRows').innerHTML=serverHistory.length?serverHistory.map((item)=>`<tr><td>${escapeHtml(localDate(item.bucketStart))}</td><td><code>${escapeHtml(item.route)}</code></td><td>${item.requestCount}</td><td>${item.http4xx} / ${item.http5xx}</td><td>${item.errorRatePercent.toLocaleString('fr-FR',{maximumFractionDigits:2})} %</td><td>${item.latencyP95Ms} / ${item.latencyP99Ms} ms</td></tr>`).join(''):'<tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr>';
+    $('#recentRequestRows').innerHTML=recentRequests.length?recentRequests.map((item)=>`<tr><td>${escapeHtml(localDate(item.timestamp))}</td><td><code>${escapeHtml(item.route)}</code></td><td><span class="event-pill ${item.status>=400?'event-danger':''}">${item.status}</span></td><td>${item.latencyMs} ms</td><td><code>${escapeHtml(item.traceId)}</code></td></tr>`).join(''):'<tr><td colspan="5" class="table-empty">Aucune requête récente.</td></tr>';
   } catch(error) { $('#performanceRows').innerHTML=`<tr><td colspan="7" class="table-empty">Métriques indisponibles : ${escapeHtml(error)}</td></tr>`; }
 }
 async function loadNotificationSettings(){
@@ -130,8 +154,8 @@ async function forgetClient(deviceId){
   try{await invoke('forget_client',{deviceId});expanded.delete(deviceId);await refreshClients();}
   catch(error){$('#error').textContent=`Retrait impossible : ${error}`;$('#error').hidden=false;}
 }
-document.querySelectorAll('.device-grid').forEach((grid)=>grid.addEventListener('click',(event)=>{const forget=event.target.closest('[data-forget]');if(forget){forgetClient(forget.dataset.forget);return;}const head=event.target.closest('[data-device]');if(!head)return;const id=head.dataset.device;expanded.has(id)?expanded.delete(id):expanded.add(id);render();}));
-document.querySelectorAll('.device-grid').forEach((grid)=>grid.addEventListener('keydown',(event)=>{const head=event.target.closest('[data-device]');if(head&&(event.key==='Enter'||event.key===' ')){event.preventDefault();const id=head.dataset.device;expanded.has(id)?expanded.delete(id):expanded.add(id);render();}}));
+document.querySelectorAll('.device-grid').forEach((grid)=>grid.addEventListener('click',(event)=>{const forget=event.target.closest('[data-forget]');if(forget){forgetClient(forget.dataset.forget);return;}const head=event.target.closest('[data-device]');if(!head)return;const id=head.dataset.device;expanded.has(id)?expanded.delete(id):expanded.add(id);render();refreshHistories().then(render);}));
+document.querySelectorAll('.device-grid').forEach((grid)=>grid.addEventListener('keydown',(event)=>{const head=event.target.closest('[data-device]');if(head&&(event.key==='Enter'||event.key===' ')){event.preventDefault();const id=head.dataset.device;expanded.has(id)?expanded.delete(id):expanded.add(id);render();refreshHistories().then(render);}}));
 $('#search').addEventListener('input',render);
 $('#copyToken').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#token').textContent);$('#copyToken').textContent='Copié !';setTimeout(()=>$('#copyToken').textContent='Copier le code',1500);}catch{$('#copyToken').textContent='Sélectionne le code';}});
 $('#settingsForm').addEventListener('submit',saveNotificationSettings);

@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,8 @@ const MAX_MEMORY_SAMPLES: usize = 100_000;
 const MAX_AUDIT_EVENTS: usize = 10_000;
 const BUCKET_SECS: u64 = 15 * 60;
 const MAX_REPORT_BYTES: u64 = 256 * 1024;
+const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+const HISTORY_MAX_POINTS: usize = 360;
 const REPORT_INTERVAL_SECS: u64 = 5;
 // Tolérance sur la durée couverte par la fenêtre d'alerte : les rapports arrivent toutes les ~5 s,
 // donc le premier échantillon tombe rarement pile au début de la fenêtre.
@@ -56,7 +59,8 @@ struct ClientReport { device_id: String, metrics: LocalMetrics }
 #[serde(rename_all = "camelCase")]
 struct ClientSnapshot { device_id: String, metrics: LocalMetrics, last_seen: u64, online: bool, source_ip: String }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ClientRecord { metrics: LocalMetrics, last_seen: u64, online: bool, source_ip: String }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -218,6 +222,7 @@ struct AdminState {
     clients: Arc<Mutex<HashMap<String, ClientRecord>>>,
     data: Arc<Mutex<RuntimeData>>,
     config_dir: PathBuf,
+    clients_dirty: Arc<AtomicBool>,
 }
 
 fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
@@ -256,6 +261,26 @@ fn collect_metrics() -> LocalMetrics {
         ram_percent: percent(ram_used_bytes, ram_total_bytes), uptime_seconds: System::uptime(), disks,
         network: NetworkInfo { connected, interfaces },
     }
+}
+
+/// Postes connus, rechargés au démarrage (hors ligne) pour ne pas « perdre » les PC éteints
+/// quand l'application admin redémarre.
+fn load_clients(config_dir: &Path) -> HashMap<String, ClientRecord> {
+    fs::read_to_string(config_dir.join("clients.json")).ok()
+        .and_then(|text| serde_json::from_str::<HashMap<String, ClientRecord>>(&text).ok())
+        .unwrap_or_default().into_iter()
+        .map(|(id, mut client)| { client.online = false; (id, client) })
+        .collect()
+}
+
+fn save_clients_if_dirty(state: &AdminState) {
+    if !state.clients_dirty.swap(false, Ordering::SeqCst) { return; }
+    let bytes = match state.clients.lock() { Ok(clients) => serde_json::to_vec(&*clients), Err(_) => return };
+    let saved = bytes.map_err(|error| error.to_string()).and_then(|bytes| {
+        let temp = state.config_dir.join("clients.json.tmp");
+        write_private(&temp, &bytes).and_then(|_| fs::rename(&temp, state.config_dir.join("clients.json"))).map_err(|error| error.to_string())
+    });
+    if let Err(error) = saved { eprintln!("Enregistrement des postes impossible : {error}"); state.clients_dirty.store(true, Ordering::SeqCst); }
 }
 
 fn latest_disk_percent(metrics: &LocalMetrics) -> u8 {
@@ -546,6 +571,7 @@ fn maintenance(state: &AdminState, now: u64) {
         for (id, client) in clients.iter_mut() {
             if client.online && now.saturating_sub(client.last_seen) > OFFLINE_AFTER_SECS {
                 client.online = false;
+                state.clients_dirty.store(true, Ordering::SeqCst);
                 disconnected.push((id.clone(), client.metrics.host_name.clone(), client.source_ip.clone()));
             }
         }
@@ -597,15 +623,41 @@ async fn get_local_metrics() -> Result<LocalMetrics, String> {
 
 #[tauri::command]
 fn get_clients(state: tauri::State<'_, AdminState>) -> Vec<ClientSnapshot> {
-    state.clients.lock().map(|clients| clients.iter().map(|(id, client)| ClientSnapshot {
+    let mut list: Vec<ClientSnapshot> = state.clients.lock().map(|clients| clients.iter().map(|(id, client)| ClientSnapshot {
         device_id: id.clone(), metrics: client.metrics.clone(), last_seen: client.last_seen, online: client.online, source_ip: client.source_ip.clone(),
-    }).collect()).unwrap_or_default()
+    }).collect()).unwrap_or_default();
+    // Ordre stable (l'ordre d'un HashMap change au gré des insertions et faisait sauter les cartes).
+    list.sort_by(|a, b| a.metrics.host_name.to_lowercase().cmp(&b.metrics.host_name.to_lowercase()).then_with(|| a.device_id.cmp(&b.device_id)));
+    list
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryPoint { timestamp: u64, cpu_percent: u8, ram_percent: u8 }
+
+/// Historique CPU/RAM récent d'un poste pour le mini-graphique, sous-échantillonné à HISTORY_MAX_POINTS.
+fn device_history(data: &RuntimeData, device_id: &str, since: u64) -> Vec<HistoryPoint> {
+    let points: Vec<&PerformanceSample> = data.samples.iter().filter(|sample| sample.device_id == device_id && sample.timestamp >= since).collect();
+    let step = points.len().div_ceil(HISTORY_MAX_POINTS).max(1);
+    points.chunks(step).map(|chunk| HistoryPoint {
+        timestamp: chunk[chunk.len() - 1].timestamp,
+        cpu_percent: chunk.iter().map(|item| item.cpu_percent).max().unwrap_or(0),
+        ram_percent: chunk.iter().map(|item| item.ram_percent).max().unwrap_or(0),
+    }).collect()
+}
+
+#[tauri::command]
+fn get_device_history(state: tauri::State<'_, AdminState>, device_id: String, minutes: Option<u64>) -> Vec<HistoryPoint> {
+    let since = now_secs().saturating_sub(minutes.unwrap_or(30).clamp(1, 24 * 60) * 60);
+    state.data.lock().map(|data| device_history(&data, &device_id, since)).unwrap_or_default()
 }
 
 #[tauri::command]
 fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Result<(), String> {
     let removed = state.clients.lock().map_err(|_| "Liste des clients indisponible.".to_string())?.remove(&device_id);
     let Some(client) = removed else { return Err("Ce poste n'est plus dans la liste.".into()); };
+    state.clients_dirty.store(true, Ordering::SeqCst);
+    save_clients_if_dirty(&state);
     if let Ok(mut data) = state.data.lock() {
         data.incidents.retain(|_, incident| incident.device_id != device_id);
         data.buckets.remove(&device_id);
@@ -707,104 +759,134 @@ fn send_test_webhooks(settings: &NotificationSettings) -> Result<String, String>
     Ok(format!("Test envoyé sur {sent} canal/canaux."))
 }
 
+fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
+    let started = Instant::now();
+    let now = now_secs();
+    let route = request.url().to_owned();
+    let source_ip = request.remote_addr().map(|address| address.ip().to_string()).unwrap_or_default();
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    let state_code;
+    let mut response = if request.method() != &tiny_http::Method::Post || route != "/api/report" {
+        state_code = 404;
+        tiny_http::Response::from_string("Not found").with_status_code(404)
+    } else {
+        let expected = format!("Bearer {}", state.token);
+        let authorized = request.headers().iter().any(|header| header.field.equiv("Authorization") && constant_time_eq(header.value.as_str().as_bytes(), expected.as_bytes()));
+        if !authorized {
+            state_code = 401;
+            let anomaly = if let Ok(mut data) = state.data.lock() {
+                let attempts = data.auth_failures.entry(source_ip.clone()).or_insert((now, 0));
+                if now.saturating_sub(attempts.0) > 60 { *attempts = (now, 0); }
+                attempts.1 = attempts.1.saturating_add(1);
+                let count = attempts.1;
+                if count <= 10 { push_audit(&state.config_dir, &mut data, "pairing_auth_failed", "", "", &source_ip, "Code d'association invalide ou absent", now); }
+                if count == 5 {
+                    push_audit(&state.config_dir, &mut data, "pairing_auth_anomaly", "", "", &source_ip, "Cinq codes d'association refusés en moins d'une minute", now);
+                    true
+                } else { false }
+            } else { false };
+            if anomaly { notify(state, "security", &format!("auth:{source_ip}"), format!("🔐 Veille-Parc · 5 codes d'association refusés en moins d'une minute depuis {source_ip}."), false); }
+            tiny_http::Response::from_string("Unauthorized").with_status_code(401)
+        } else if request.body_length().is_some_and(|length| length as u64 > MAX_REPORT_BYTES) {
+            state_code = 413;
+            tiny_http::Response::from_string("Report too large").with_status_code(413)
+        } else {
+            // Lecture bornée : un client ne peut pas saturer la mémoire avec un corps sans Content-Length.
+            let mut body = String::new();
+            let read = request.as_reader().take(MAX_REPORT_BYTES + 1).read_to_string(&mut body);
+            let parsed = read.ok().filter(|size| (*size as u64) <= MAX_REPORT_BYTES).and_then(|_| serde_json::from_str::<ClientReport>(&body).ok());
+            match parsed.filter(|report| !report.device_id.trim().is_empty() && report.device_id.len() <= 128) {
+                Some(report) => {
+                    state_code = 200;
+                    let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    let report_device_id = report.device_id.clone();
+                    let host_name = report.metrics.host_name.clone();
+                    let mut should_log_connection = true;
+                    let mut was_reconnected = false;
+                    let mut missed_disconnect = None;
+                    if let Ok(mut clients) = state.clients.lock() {
+                        if let Some(previous) = clients.get(&report_device_id) {
+                            was_reconnected = !previous.online || now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS;
+                            should_log_connection = was_reconnected;
+                            if previous.online && now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS {
+                                missed_disconnect = Some((previous.source_ip.clone(), previous.last_seen));
+                            }
+                        }
+                        clients.insert(report_device_id.clone(), ClientRecord { metrics: report.metrics.clone(), last_seen: now, online: true, source_ip: source_ip.clone() });
+                        if should_log_connection { state.clients_dirty.store(true, Ordering::SeqCst); }
+                    }
+                    if let Ok(mut data) = state.data.lock() {
+                        if let Some((old_ip, _)) = &missed_disconnect {
+                            push_audit(&state.config_dir, &mut data, "client_disconnected", &report_device_id, &host_name, old_ip, "Le client a dépassé le délai de 15 secondes hors ligne", now);
+                        }
+                        if should_log_connection {
+                            let detail = if was_reconnected { "Le client s'est reconnecté" } else { "Nouvelle session client" };
+                            push_audit(&state.config_dir, &mut data, "client_connected", &report_device_id, &host_name, &source_ip, detail, now);
+                        }
+                        let sample = PerformanceSample {
+                            timestamp: now, trace_id: trace_id.clone(), route: route.clone(), app_version: env!("CARGO_PKG_VERSION").into(),
+                            device_id: report_device_id.clone(), host_name: host_name.clone(), cpu_percent: report.metrics.cpu_percent,
+                            ram_percent: report.metrics.ram_percent, disk_percent: latest_disk_percent(&report.metrics), ingest_ms: elapsed,
+                        };
+                        append_sample(&state.config_dir, &mut data, sample);
+                    }
+                    if missed_disconnect.is_some() {
+                        notify(state, "offline", &format!("offline:{report_device_id}"), format!("⚠️ Veille-Parc · {} a été hors ligne puis s'est reconnecté.", host_name), false);
+                    }
+                    evaluate_performance(state, &report_device_id, &host_name, now);
+                    tiny_http::Response::from_string("ok")
+                }
+                None => { state_code = 400; tiny_http::Response::from_string("Invalid report").with_status_code(400) }
+            }
+        }
+    };
+    let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if let Ok(mut data) = state.data.lock() { add_request_metric(&state.config_dir, &mut data, now, &trace_id, &route, state_code, elapsed); }
+    if route == "/api/report" { evaluate_receiver_performance(state, now); }
+    response.add_header(tiny_http::Header::from_bytes(&b"X-Trace-Id"[..], trace_id.as_bytes()).expect("Header de trace valide"));
+    let _ = request.respond(response);
+}
+
 fn start_receiver(state: Arc<AdminState>) {
     thread::spawn(move || {
         let server = match tiny_http::Server::http("0.0.0.0:38741") {
             Ok(server) => server,
             Err(error) => { eprintln!("Serveur clients Veille-Parc indisponible : {error}"); return; }
         };
-        for mut request in server.incoming_requests() {
-            let started = Instant::now();
-            let now = now_secs();
-            let route = request.url().to_owned();
-            let source_ip = request.remote_addr().map(|address| address.ip().to_string()).unwrap_or_default();
-            let trace_id = uuid::Uuid::new_v4().simple().to_string();
-            let state_code;
-            let mut response = if request.method() != &tiny_http::Method::Post || route != "/api/report" {
-                state_code = 404;
-                tiny_http::Response::from_string("Not found").with_status_code(404)
-            } else {
-                let expected = format!("Bearer {}", state.token);
-                let authorized = request.headers().iter().any(|header| header.field.equiv("Authorization") && constant_time_eq(header.value.as_str().as_bytes(), expected.as_bytes()));
-                if !authorized {
-                    state_code = 401;
-                    let anomaly = if let Ok(mut data) = state.data.lock() {
-                        let attempts = data.auth_failures.entry(source_ip.clone()).or_insert((now, 0));
-                        if now.saturating_sub(attempts.0) > 60 { *attempts = (now, 0); }
-                        attempts.1 = attempts.1.saturating_add(1);
-                        let count = attempts.1;
-                        if count <= 10 { push_audit(&state.config_dir, &mut data, "pairing_auth_failed", "", "", &source_ip, "Code d'association invalide ou absent", now); }
-                        if count == 5 {
-                            push_audit(&state.config_dir, &mut data, "pairing_auth_anomaly", "", "", &source_ip, "Cinq codes d'association refusés en moins d'une minute", now);
-                            true
-                        } else { false }
-                    } else { false };
-                    if anomaly { notify(&state, "security", &format!("auth:{source_ip}"), format!("🔐 Veille-Parc · 5 codes d'association refusés en moins d'une minute depuis {source_ip}."), false); }
-                    tiny_http::Response::from_string("Unauthorized").with_status_code(401)
-                } else if request.body_length().is_some_and(|length| length as u64 > MAX_REPORT_BYTES) {
-                    state_code = 413;
-                    tiny_http::Response::from_string("Report too large").with_status_code(413)
-                } else {
-                    // Lecture bornée : un client ne peut pas saturer la mémoire avec un corps sans Content-Length.
-                    let mut body = String::new();
-                    let read = request.as_reader().take(MAX_REPORT_BYTES + 1).read_to_string(&mut body);
-                    let parsed = read.ok().filter(|size| (*size as u64) <= MAX_REPORT_BYTES).and_then(|_| serde_json::from_str::<ClientReport>(&body).ok());
-                    match parsed.filter(|report| !report.device_id.trim().is_empty() && report.device_id.len() <= 128) {
-                        Some(report) => {
-                            state_code = 200;
-                            let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                            let report_device_id = report.device_id.clone();
-                            let host_name = report.metrics.host_name.clone();
-                            let mut should_log_connection = true;
-                            let mut was_reconnected = false;
-                            let mut missed_disconnect = None;
-                            if let Ok(mut clients) = state.clients.lock() {
-                                if let Some(previous) = clients.get(&report_device_id) {
-                                    was_reconnected = !previous.online || now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS;
-                                    should_log_connection = was_reconnected;
-                                    if previous.online && now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS {
-                                        missed_disconnect = Some((previous.source_ip.clone(), previous.last_seen));
-                                    }
-                                }
-                                clients.insert(report_device_id.clone(), ClientRecord { metrics: report.metrics.clone(), last_seen: now, online: true, source_ip: source_ip.clone() });
-                            }
-                            if let Ok(mut data) = state.data.lock() {
-                                if let Some((old_ip, _)) = &missed_disconnect {
-                                    push_audit(&state.config_dir, &mut data, "client_disconnected", &report_device_id, &host_name, old_ip, "Le client a dépassé le délai de 15 secondes hors ligne", now);
-                                }
-                                if should_log_connection {
-                                    let detail = if was_reconnected { "Le client s'est reconnecté" } else { "Nouvelle session client" };
-                                    push_audit(&state.config_dir, &mut data, "client_connected", &report_device_id, &host_name, &source_ip, detail, now);
-                                }
-                                let sample = PerformanceSample {
-                                    timestamp: now, trace_id: trace_id.clone(), route: route.clone(), app_version: env!("CARGO_PKG_VERSION").into(),
-                                    device_id: report_device_id.clone(), host_name: host_name.clone(), cpu_percent: report.metrics.cpu_percent,
-                                    ram_percent: report.metrics.ram_percent, disk_percent: latest_disk_percent(&report.metrics), ingest_ms: elapsed,
-                                };
-                                append_sample(&state.config_dir, &mut data, sample);
-                            }
-                            if missed_disconnect.is_some() {
-                                notify(&state, "offline", &format!("offline:{report_device_id}"), format!("⚠️ Veille-Parc · {} a été hors ligne puis s'est reconnecté.", host_name), false);
-                            }
-                            evaluate_performance(&state, &report_device_id, &host_name, now);
-                            tiny_http::Response::from_string("ok")
-                        }
-                        None => { state_code = 400; tiny_http::Response::from_string("Invalid report").with_status_code(400) }
-                    }
-                }
-            };
-            let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            if let Ok(mut data) = state.data.lock() { add_request_metric(&state.config_dir, &mut data, now, &trace_id, &route, state_code, elapsed); }
-            if route == "/api/report" { evaluate_receiver_performance(&state, now); }
-            response.add_header(tiny_http::Header::from_bytes(&b"X-Trace-Id"[..], trace_id.as_bytes()).expect("Header de trace valide"));
-            let _ = request.respond(response);
-            if now.saturating_sub(state.data.lock().map(|data| data.last_maintenance).unwrap_or(now)) >= 60 { maintenance(&state, now); }
-        }
+        serve_requests(state, server);
     });
 }
 
+/// Un thread par requête : un client lent (corps envoyé au compte-gouttes) ne bloque plus
+/// les rapports des autres postes. Le nombre de requêtes simultanées reste plafonné.
+fn serve_requests(state: Arc<AdminState>, server: tiny_http::Server) {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    for request in server.incoming_requests() {
+        if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_REQUESTS {
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            let _ = request.respond(tiny_http::Response::from_string("Busy").with_status_code(503));
+            continue;
+        }
+        let state = state.clone();
+        let in_flight = in_flight.clone();
+        thread::spawn(move || {
+            handle_request(&state, request);
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
 fn start_monitor(state: Arc<AdminState>) {
-    thread::spawn(move || loop { thread::sleep(Duration::from_secs(5)); maintenance(&state, now_secs()); });
+    thread::spawn(move || {
+        let mut ticks: u64 = 0;
+        loop {
+            thread::sleep(Duration::from_secs(5)); maintenance(&state, now_secs());
+            // Connexions/déconnexions : écriture immédiate ; dernières mesures : toutes les minutes.
+            ticks += 1;
+            if ticks % 12 == 0 { state.clients_dirty.store(true, Ordering::SeqCst); }
+            save_clients_if_dirty(&state);
+        }
+    });
 }
 
 fn main() {
@@ -822,15 +904,15 @@ fn main() {
                 None => { let value = uuid::Uuid::new_v4().simple().to_string(); write_private(&token_path, value.as_bytes())?; value }
             };
             let now = now_secs();
-            let clients = Arc::new(Mutex::new(HashMap::new()));
+            let clients = Arc::new(Mutex::new(load_clients(&config_dir)));
             let data = Arc::new(Mutex::new(load_runtime(&config_dir, now)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir });
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)) });
             start_receiver(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_local_metrics, get_clients, forget_client, get_pairing_token, get_audit_events,
+            get_local_metrics, get_clients, get_device_history, forget_client, get_pairing_token, get_audit_events,
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
             get_notification_settings, save_notification_settings, send_test_notification
         ])
@@ -864,6 +946,103 @@ mod tests {
         assert!(constant_time_eq(b"Bearer abc", b"Bearer abc"));
         assert!(!constant_time_eq(b"Bearer abc", b"Bearer abd"));
         assert!(!constant_time_eq(b"Bearer ", b"Bearer abc"));
+    }
+
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn test_state() -> Arc<AdminState> {
+        let dir = std::env::temp_dir().join(format!("veille-parc-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        Arc::new(AdminState {
+            token: "0123456789abcdef0123456789abcdef".into(),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            data: Arc::new(Mutex::new(load_runtime(&dir, now_secs()))),
+            config_dir: dir,
+            clients_dirty: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn start_test_server(state: &Arc<AdminState>) -> std::net::SocketAddr {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let state = state.clone();
+        thread::spawn(move || serve_requests(state, server));
+        address
+    }
+
+    fn report_body(device_id: &str, host: &str) -> String {
+        json!({"deviceId": device_id, "metrics": {
+            "hostName": host, "osName": "Linux", "cpuPercent": 12, "cpuCount": 4,
+            "ramTotalBytes": 1000, "ramUsedBytes": 500, "ramPercent": 50, "uptimeSeconds": 60,
+            "disks": [], "network": {"connected": true, "interfaces": []}
+        }}).to_string()
+    }
+
+    fn post(address: std::net::SocketAddr, token: &str, body: &str) -> u16 {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "POST /api/report HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn receiver_accepts_valid_reports_and_rejects_bad_ones() {
+        let state = test_state();
+        let address = start_test_server(&state);
+        assert_eq!(post(address, "mauvais-code", &report_body("pc-1", "PC1")), 401);
+        assert_eq!(post(address, &state.token, &"x".repeat(300 * 1024)), 413);
+        assert_eq!(post(address, &state.token, "{pas du json"), 400);
+        assert_eq!(post(address, &state.token, &report_body("pc-1", "PC1")), 200);
+        let clients = state.clients.lock().unwrap();
+        assert!(clients.get("pc-1").is_some_and(|client| client.online && client.metrics.host_name == "PC1"));
+        assert!(state.clients_dirty.load(Ordering::SeqCst), "une nouvelle connexion doit déclencher l'enregistrement");
+    }
+
+    #[test]
+    fn slow_client_does_not_block_other_reports() {
+        let state = test_state();
+        let address = start_test_server(&state);
+        // Annonce 1000 octets mais n'en envoie qu'un : avant, toute la file d'attente restait bloquée.
+        let mut slow = TcpStream::connect(address).unwrap();
+        write!(slow, "POST /api/report HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: 1000\r\n\r\n{{", state.token).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        assert_eq!(post(address, &state.token, &report_body("pc-2", "PC2")), 200);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(slow);
+    }
+
+    #[test]
+    fn known_clients_survive_restart_as_offline() {
+        let state = test_state();
+        let metrics: LocalMetrics = serde_json::from_value(serde_json::from_str::<serde_json::Value>(&report_body("pc-3", "PC3")).unwrap()["metrics"].clone()).unwrap();
+        state.clients.lock().unwrap().insert("pc-3".into(), ClientRecord { metrics, last_seen: 42, online: true, source_ip: "10.0.0.3".into() });
+        state.clients_dirty.store(true, Ordering::SeqCst);
+        save_clients_if_dirty(&state);
+        let loaded = load_clients(&state.config_dir);
+        let client = loaded.get("pc-3").expect("poste rechargé");
+        assert!(!client.online);
+        assert_eq!((client.last_seen, client.source_ip.as_str()), (42, "10.0.0.3"));
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(fs::metadata(state.config_dir.join("clients.json")).unwrap().permissions().mode() & 0o777, 0o600); }
+    }
+
+    #[test]
+    fn device_history_is_downsampled_with_peaks() {
+        let state = test_state();
+        let mut data = state.data.lock().unwrap();
+        for index in 0..1000u64 {
+            data.samples.push_back(PerformanceSample {
+                timestamp: 10_000 + index, trace_id: String::new(), route: String::new(), app_version: String::new(),
+                device_id: "pc".into(), host_name: "PC".into(), cpu_percent: if index == 500 { 99 } else { 10 }, ram_percent: 40, disk_percent: 0, ingest_ms: 0,
+            });
+        }
+        let points = device_history(&data, "pc", 0);
+        assert!(points.len() <= HISTORY_MAX_POINTS);
+        assert!(points.iter().any(|point| point.cpu_percent == 99), "un pic ne doit pas disparaître au sous-échantillonnage");
+        assert!(device_history(&data, "autre", 0).is_empty());
     }
 
     #[test]
