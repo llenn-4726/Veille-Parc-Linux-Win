@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use sysinfo::{Disks, System};
 
 #[derive(Serialize)]
@@ -60,9 +60,46 @@ fn install_executable()->Result<PathBuf,String>{
     let bin=PathBuf::from(home).join(".local/bin"); std::fs::create_dir_all(&bin).map_err(|e|e.to_string())?;
     let target=bin.join("veille-parc-client");
     let current=std::env::current_exe().map_err(|e|e.to_string())?;
-    if current!=target { std::fs::copy(&current,&target).map_err(|e|e.to_string())?; }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let mut permissions=std::fs::metadata(&target).map_err(|e|e.to_string())?.permissions(); permissions.set_mode(0o755); std::fs::set_permissions(&target,permissions).map_err(|e|e.to_string())?; }
+    let same_file=std::fs::canonicalize(&current).ok().zip(std::fs::canonicalize(&target).ok()).is_some_and(|(a,b)|a==b);
+    if !same_file {
+        // Copie puis renommage : écraser directement un binaire en cours d'exécution
+        // (l'agent en arrière-plan) échoue sous Linux avec « Text file busy ».
+        let staging=bin.join(".veille-parc-client.new");
+        std::fs::copy(&current,&staging).map_err(|e|e.to_string())?;
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&staging,std::fs::Permissions::from_mode(0o755)).map_err(|e|e.to_string())?; }
+        std::fs::rename(&staging,&target).map_err(|e|{let _=std::fs::remove_file(&staging);e.to_string()})?;
+    }
     Ok(target)
+}
+fn write_private(path:&PathBuf,contents:&str)->std::io::Result<()>{
+    let mut options=std::fs::OpenOptions::new(); options.create(true).truncate(true).write(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let mut file=options.open(path)?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
+    file.write_all(contents.as_bytes())
+}
+fn random_hex(bytes:usize)->String{
+    let mut buffer=vec![0u8;bytes];
+    if std::fs::File::open("/dev/urandom").and_then(|mut file|file.read_exact(&mut buffer)).is_err(){
+        // Repli improbable : horloge + PID, suffisant pour distinguer deux postes.
+        let seed=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d|d.as_nanos()).unwrap_or(0)^(std::process::id() as u128);
+        for (index,byte) in buffer.iter_mut().enumerate(){*byte=(seed>>((index%16)*8)) as u8;}
+    }
+    buffer.iter().map(|byte|format!("{byte:02x}")).collect()
+}
+/// Identifiant stable du poste. Le nom d'hôte seul ne suffit pas : les salles clonées
+/// ont souvent plusieurs PC du même nom, qui se remplaçaient alors dans le tableau de bord.
+/// Un nouvel identifiant est créé si le nom d'hôte change (image disque clonée puis renommée).
+fn device_id(dir:&std::path::Path)->String{
+    let host=System::host_name().unwrap_or_else(||"linux-client".into());
+    let path=dir.join(".veille-parc-device-id");
+    let label=|id:&str|{let host:String=host.chars().filter(|c|!c.is_whitespace()).take(100).collect();format!("{host}-{}",&id[..8])};
+    if let Some((id,saved_host))=std::fs::read_to_string(&path).ok().and_then(|text|text.trim().split_once(' ').map(|(a,b)|(a.to_owned(),b.to_owned()))){
+        if saved_host==host && id.len()==32 && id.chars().all(|c|c.is_ascii_hexdigit()) { return label(&id); }
+    }
+    let id=random_hex(16);
+    if let Err(error)=write_private(&path,&format!("{id} {host}\n")){eprintln!("Identifiant du poste non enregistré : {error}");}
+    label(&id)
 }
 fn load_config(path:&PathBuf) -> Result<Config,String> {
     let contents=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
@@ -82,6 +119,7 @@ fn configure_gui(path:&PathBuf)->Result<Config,String>{
     gtk::init().map_err(|_|"Impossible d’ouvrir l’interface graphique GTK.".to_owned())?;
     use gtk::prelude::*;
     let previous=load_config(path).ok();
+    let port=previous.as_ref().map(|config|config.port).unwrap_or(38741);
     let window=gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("Configurer Veille-Parc Client"); window.set_default_size(480,300); window.set_position(gtk::WindowPosition::Center);
     let outer=gtk::Box::new(gtk::Orientation::Vertical,12); outer.set_margin_top(24); outer.set_margin_bottom(24); outer.set_margin_start(26); outer.set_margin_end(26);
@@ -92,12 +130,12 @@ fn configure_gui(path:&PathBuf)->Result<Config,String>{
     let token_label=gtk::Label::new(Some("Code d’association")); token_label.set_xalign(0.0); let token_entry=gtk::Entry::new(); token_entry.set_visibility(false); token_entry.set_placeholder_text(Some("Code affiché sur le PC admin"));
     if let Some(config)=previous { ip_entry.set_text(&config.server_ip); token_entry.set_text(&config.token); }
     grid.attach(&ip_label,0,0,1,1); grid.attach(&ip_entry,1,0,1,1); grid.attach(&token_label,0,1,1,1); grid.attach(&token_entry,1,1,1,1); outer.pack_start(&grid,false,false,0);
-    let status=gtk::Label::new(Some("Le port TCP 38741 doit être autorisé entre les deux PC.")); status.set_xalign(0.0); status.set_line_wrap(true); outer.pack_start(&status,false,false,0);
+    let status=gtk::Label::new(Some(&format!("Le port TCP {port} doit être autorisé entre les deux PC."))); status.set_xalign(0.0); status.set_line_wrap(true); outer.pack_start(&status,false,false,0);
     let buttons=gtk::Box::new(gtk::Orientation::Horizontal,8); buttons.set_halign(gtk::Align::End);
     let cancel=gtk::Button::with_label("Annuler"); let save=gtk::Button::with_label("Enregistrer et démarrer"); buttons.pack_start(&cancel,false,false,0); buttons.pack_start(&save,false,false,0); outer.pack_start(&buttons,false,false,0);
     window.add(&outer); let result:Rc<RefCell<Option<Config>>>=Rc::new(RefCell::new(None));
     {let result=result.clone();let ip=ip_entry.clone();let token=token_entry.clone();let status=status.clone();save.connect_clicked(move |_|{
-      match validate_config(Config{server_ip:ip.text().to_string(),token:token.text().to_string(),port:38741}){
+      match validate_config(Config{server_ip:ip.text().trim().to_string(),token:token.text().trim().to_string(),port}){
         Ok(config)=>{*result.borrow_mut()=Some(config);status.set_text("Configuration enregistrée. Démarrage du client…");gtk::main_quit();},
         Err(error)=>status.set_text(&error),
       }
@@ -127,16 +165,32 @@ fn install_autostart(executable:&PathBuf)->Result<(),String>{
 fn start_background(executable:&PathBuf)->Result<(),String>{
     std::process::Command::new(executable).arg("--background").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_|()).map_err(|e|e.to_string())
 }
-fn run_agent(config:Config){
-    let Config{server_ip,token,port}=config;
+fn modified(path:&PathBuf)->Option<SystemTime>{std::fs::metadata(path).and_then(|meta|meta.modified()).ok()}
+/// Verrou d'instance unique : relancer le client (démarrage de session + lancement manuel,
+/// ou reconfiguration) ne doit pas créer un second agent qui enverrait des rapports en double.
+/// Le verrou est libéré automatiquement par le noyau quand le processus se termine.
+fn acquire_agent_lock(dir:&std::path::Path)->Option<std::fs::File>{
+    let file=std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".veille-parc-client.lock")).ok()?;
+    file.try_lock().ok().map(|_|file)
+}
+fn run_agent(config_path:PathBuf,config:Config){
+    let Some(_lock)=acquire_agent_lock(config_path.parent().unwrap()) else { println!("Un agent Veille-Parc est déjà actif sur cette session."); return; };
+    let mut config=config;
+    let mut config_time=modified(&config_path);
     let mut system=System::new_all(); std::thread::sleep(Duration::from_millis(250));
-    let device_id=System::host_name().unwrap_or_else(||"linux-client".into());
-    let server_addr:Option<SocketAddr>=format!("{server_ip}:{port}").to_socket_addrs().ok().and_then(|mut values|values.next());
+    let device_id=device_id(config_path.parent().unwrap());
+    let server_addr:Option<SocketAddr>=format!("{}:{}",config.server_ip,config.port).to_socket_addrs().ok().and_then(|mut values|values.next());
     if server_addr.is_none(){eprintln!("Adresse admin invalide");std::process::exit(2)}
-    println!("Client Veille-Parc actif pour {} → {}:{}",device_id,server_ip,port);
+    println!("Client Veille-Parc actif pour {} → {}:{}",device_id,config.server_ip,config.port);
     loop {
+        // Recharge la configuration si `--configure` l'a modifiée, sans redémarrer l'agent.
+        let current_time=modified(&config_path);
+        if current_time!=config_time {
+            config_time=current_time;
+            match load_config(&config_path){Ok(updated)=>{println!("Configuration rechargée → {}:{}",updated.server_ip,updated.port);config=updated;},Err(error)=>eprintln!("Nouvelle configuration ignorée : {error}")}
+        }
         let report=Report{device_id:device_id.clone(),metrics:collect(&mut system)};
-        match send_report(&server_ip,port,&token,&report){Ok(())=>println!("Mesures envoyées · CPU {}% · RAM {}%",report.metrics.cpu_percent,report.metrics.ram_percent),Err(error)=>eprintln!("Admin injoignable ({error}); nouvel essai dans 5 s")}
+        match send_report(&config.server_ip,config.port,&config.token,&report){Ok(())=>println!("Mesures envoyées · CPU {}% · RAM {}%",report.metrics.cpu_percent,report.metrics.ram_percent),Err(error)=>eprintln!("Admin injoignable ({error}); nouvel essai dans 5 s")}
         std::thread::sleep(Duration::from_secs(5));
     }
 }
@@ -147,12 +201,14 @@ fn main(){
     let ready_marker=executable.parent().unwrap().join(".veille-parc-client-ready");
     if args.iter().any(|arg|arg=="--background") {
         let config=load_config(&config_path).unwrap_or_else(|error|{eprintln!("Configuration invalide : {error}");std::process::exit(2)});
-        run_agent(config); return;
+        // Les installations antérieures écrivaient client.conf (qui contient le code) en lecture pour tous.
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _=std::fs::set_permissions(&config_path,std::fs::Permissions::from_mode(0o600)); }
+        run_agent(config_path,config); return;
     }
     if args.iter().any(|arg|arg=="--configure")||!ready_marker.exists(){
         let config=configure_gui(&config_path).unwrap_or_else(|error|{eprintln!("Configuration annulée : {error}");std::process::exit(2)});
         let contents=format!("server_ip={}\ntoken={}\nport={}\n",config.server_ip,config.token,config.port);
-        if let Err(error)=std::fs::write(&config_path,contents).and_then(|_|std::fs::write(&ready_marker,"ok")){eprintln!("Impossible d’enregistrer la configuration : {error}");std::process::exit(2)}
+        if let Err(error)=write_private(&config_path,&contents).and_then(|_|std::fs::write(&ready_marker,"ok")){eprintln!("Impossible d’enregistrer la configuration : {error}");std::process::exit(2)}
         if let Err(error)=install_autostart(&executable){eprintln!("Configuration enregistrée, mais démarrage automatique indisponible : {error}");}
         if let Err(error)=start_background(&executable){eprintln!("Configuration enregistrée, mais démarrage du client impossible : {error}");std::process::exit(2)}
         return;

@@ -45,7 +45,7 @@ function deviceCard(device) {
     </div>
     <div class="metrics">${percentBar('PROCESSEUR',metrics.cpuPercent,'#438be0')}${percentBar('MÉMOIRE RAM',metrics.ramPercent,'#7b68c9')}${percentBar('DISQUE PRINCIPAL',disk.percent,'#e4a33b')}</div>
     <div class="volume-summary">${metrics.disks.length} volume${metrics.disks.length===1?'':'s'} · ${bytes(disk.totalBytes-disk.usedBytes)} libres sur ${escapeHtml(disk.mountPoint || disk.name)}</div>
-    ${isExpanded ? `<div class="device-details"><div class="details-title">STOCKAGE</div>${drives}<div class="details-title" style="margin-top:16px">RÉSEAU</div><div class="network-details">${network}</div></div>` : ''}
+    ${isExpanded ? `<div class="device-details"><div class="details-title">STOCKAGE</div>${drives}<div class="details-title" style="margin-top:16px">RÉSEAU</div><div class="network-details">${network}</div>${!device.local && !device.online ? `<div class="details-actions"><button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">Retirer ce poste de la liste</button></div>` : ''}</div>` : ''}
   </article>`;
 }
 function alerts() {
@@ -76,7 +76,7 @@ async function refreshLocal(){try{localMetrics=await invoke('get_local_metrics')
 async function refreshClients(){try{clients=await invoke('get_clients');incidents=await invoke('get_active_incidents');render();}catch(error){$('#error').textContent=`Lecture des clients impossible : ${error}`;$('#error').hidden=false;}}
 async function loadToken(){try{$('#token').textContent=await invoke('get_pairing_token');}catch{$('#token').textContent='Indisponible';}}
 
-const eventLabels={client_connected:'Connexion du poste',client_disconnected:'Déconnexion du poste',pairing_auth_failed:'Échec du code',pairing_auth_anomaly:'Échecs répétés',performance_alert:'Alerte performance',performance_resolved:'Incident résolu',notification_sent:'Notification envoyée',notification_failed:'Échec de notification'};
+const eventLabels={client_connected:'Connexion du poste',client_disconnected:'Déconnexion du poste',pairing_auth_failed:'Échec du code',pairing_auth_anomaly:'Échecs répétés',client_forgotten:'Poste retiré',performance_alert:'Alerte performance',performance_resolved:'Incident résolu',notification_sent:'Notification envoyée',notification_failed:'Échec de notification'};
 async function refreshAudit(){
   try {
     auditEvents=await invoke('get_audit_events',{limit:500});
@@ -125,7 +125,12 @@ const titles={overview:'Vue d’ensemble',devices:'Ordinateurs',alerts:'Centre d
 function showView(name){document.querySelectorAll('.view').forEach((view)=>view.classList.toggle('active',view.id===`view-${name}`));document.querySelectorAll('.nav-item').forEach((item)=>item.classList.toggle('active',item.dataset.view===name));$('#pageTitle').textContent=titles[name]||titles.overview;if(name==='audit')refreshAudit();if(name==='performance')refreshPerformance();if(name==='notifications')loadNotificationSettings();}
 document.querySelectorAll('.nav-item').forEach((item)=>item.addEventListener('click',()=>showView(item.dataset.view)));
 document.querySelectorAll('[data-goto]').forEach((item)=>item.addEventListener('click',()=>showView(item.dataset.goto)));
-document.querySelectorAll('.device-grid').forEach((grid)=>grid.addEventListener('click',(event)=>{const head=event.target.closest('[data-device]');if(!head)return;const id=head.dataset.device;expanded.has(id)?expanded.delete(id):expanded.add(id);render();}));
+async function forgetClient(deviceId){
+  if(!window.confirm('Retirer ce poste de la liste ? Il réapparaîtra s’il envoie un nouveau rapport.'))return;
+  try{await invoke('forget_client',{deviceId});expanded.delete(deviceId);await refreshClients();}
+  catch(error){$('#error').textContent=`Retrait impossible : ${error}`;$('#error').hidden=false;}
+}
+document.querySelectorAll('.device-grid').forEach((grid)=>grid.addEventListener('click',(event)=>{const forget=event.target.closest('[data-forget]');if(forget){forgetClient(forget.dataset.forget);return;}const head=event.target.closest('[data-device]');if(!head)return;const id=head.dataset.device;expanded.has(id)?expanded.delete(id):expanded.add(id);render();}));
 document.querySelectorAll('.device-grid').forEach((grid)=>grid.addEventListener('keydown',(event)=>{const head=event.target.closest('[data-device]');if(head&&(event.key==='Enter'||event.key===' ')){event.preventDefault();const id=head.dataset.device;expanded.has(id)?expanded.delete(id):expanded.add(id);render();}}));
 $('#search').addEventListener('input',render);
 $('#copyToken').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#token').textContent);$('#copyToken').textContent='Copié !';setTimeout(()=>$('#copyToken').textContent='Copier le code',1500);}catch{$('#copyToken').textContent='Sélectionne le code';}});

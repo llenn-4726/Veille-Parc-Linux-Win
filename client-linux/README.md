@@ -11,6 +11,8 @@ L'agent lit les ressources du PC et envoie un rapport à l'application admin tou
 
 L'agent est ajouté au démarrage de session Linux (`~/.config/autostart/veille-parc-client.desktop`) : il reprend après redémarrage sans demander de reconfiguration. Pour modifier l'adresse ou le code, lance `~/.local/bin/veille-parc-client --configure`. Pour arrêter temporairement l'agent, termine « veille-parc-client » depuis le Moniteur système ; pour désactiver son démarrage automatique, supprime le fichier `.desktop` indiqué plus haut. Après 15 secondes sans rapport, le PC passe hors ligne dans le tableau de bord.
 
+Un seul agent tourne par session : relancer le client alors qu'il est déjà actif ne crée pas de doublon. Une reconfiguration (`--configure`) est appliquée par l'agent en cours au rapport suivant, sans redémarrage. Le fichier `client.conf`, qui contient le code d'association, n'est lisible que par l'utilisateur.
+
 ## Sécurité réseau
 
 Le serveur admin écoute sur le port TCP 38741 et exige le code d'association. Autorise ce port uniquement depuis le réseau local de confiance. Les rapports HTTP ne sont pas chiffrés : ne pas exposer ce port à Internet ou à un réseau public.
