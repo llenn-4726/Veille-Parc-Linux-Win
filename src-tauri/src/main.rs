@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -20,6 +20,11 @@ const AUDIT_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
 const MAX_MEMORY_SAMPLES: usize = 100_000;
 const MAX_AUDIT_EVENTS: usize = 10_000;
 const BUCKET_SECS: u64 = 15 * 60;
+const MAX_REPORT_BYTES: u64 = 256 * 1024;
+const REPORT_INTERVAL_SECS: u64 = 5;
+// Tolérance sur la durée couverte par la fenêtre d'alerte : les rapports arrivent toutes les ~5 s,
+// donc le premier échantillon tombe rarement pile au début de la fenêtre.
+const SUSTAIN_TOLERANCE_SECS: u64 = 2 * REPORT_INTERVAL_SECS;
 
 static SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
 
@@ -268,6 +273,25 @@ fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
 }
 
 fn utc_day(timestamp: u64) -> u64 { timestamp / 86_400 }
+
+/// Écrit un fichier lisible uniquement par l'utilisateur courant sous Unix (code d'association, réglages).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new(); options.create(true).truncate(true).write(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let mut file = options.open(path)?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(fs::Permissions::from_mode(0o600))?; }
+    file.write_all(bytes)
+}
+
+/// Comparaison en temps constant pour ne pas révéler le code d'association par mesure de durée.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn covers_window(first: u64, last: u64, window_secs: u64) -> bool {
+    last.saturating_sub(first).saturating_add(SUSTAIN_TOLERANCE_SECS) >= window_secs
+}
 fn performance_file(config_dir: &Path, prefix: &str, timestamp: u64) -> PathBuf { config_dir.join(format!("{prefix}-{}.jsonl", utc_day(timestamp))) }
 
 fn quantile<T: Ord + Copy>(values: &[T], percentile: usize) -> Option<T> {
@@ -396,11 +420,7 @@ fn append_sample_to_bucket(data: &mut RuntimeData, sample: PerformanceSample) {
 
 fn write_notification_settings(config_dir: &Path, settings: &NotificationSettings) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(settings).map_err(|_| "Impossible d'enregistrer les réglages.".to_string())?;
-    let path = config_dir.join("notifications.json");
-    let mut options = OpenOptions::new(); options.create(true).truncate(true).write(true);
-    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    let mut file = options.open(path).map_err(|_| "Impossible d'enregistrer les réglages.".to_string())?;
-    file.write_all(&bytes).map_err(|_| "Impossible d'enregistrer les réglages.".to_string())
+    write_private(&config_dir.join("notifications.json"), &bytes).map_err(|_| "Impossible d'enregistrer les réglages.".to_string())
 }
 
 fn validate_webhook(value: &str) -> Result<(), String> {
@@ -480,8 +500,8 @@ fn evaluate_performance(state: &AdminState, device_id: &str, host_name: &str, ti
         let settings = data.settings.clone();
         let start = timestamp.saturating_sub(settings.sustain_minutes * 60);
         let samples = data.samples.iter().filter(|sample| sample.device_id == device_id && sample.timestamp >= start && sample.timestamp <= timestamp).collect::<Vec<_>>();
-        let min_count = ((settings.sustain_minutes * 60 / 5) as usize * 7 / 10).max(1);
-        if samples.len() < min_count || samples.last().zip(samples.first()).is_none_or(|(last, first)| last.timestamp.saturating_sub(first.timestamp) < settings.sustain_minutes * 60) { return; }
+        let min_count = ((settings.sustain_minutes * 60 / REPORT_INTERVAL_SECS) as usize * 7 / 10).max(1);
+        if samples.len() < min_count || samples.last().zip(samples.first()).is_none_or(|(last, first)| !covers_window(first.timestamp, last.timestamp, settings.sustain_minutes * 60)) { return; }
         let cpu = samples.iter().map(|item| item.cpu_percent).collect::<Vec<_>>();
         let ram = samples.iter().map(|item| item.ram_percent).collect::<Vec<_>>();
         let disk = samples.iter().map(|item| item.disk_percent).collect::<Vec<_>>();
@@ -503,11 +523,11 @@ fn evaluate_receiver_performance(state: &AdminState, timestamp: u64) {
         let settings = data.settings.clone();
         let latency_start = timestamp.saturating_sub(settings.sustain_minutes * 60);
         let latency_requests = data.requests.iter().filter(|item| item.route == "/api/report" && item.timestamp >= latency_start && item.timestamp <= timestamp).collect::<Vec<_>>();
-        if latency_requests.len() < 10 || latency_requests.last().zip(latency_requests.first()).is_none_or(|(last, first)| last.timestamp.saturating_sub(first.timestamp) < settings.sustain_minutes * 60) { return; }
+        if latency_requests.len() < 10 || latency_requests.last().zip(latency_requests.first()).is_none_or(|(last, first)| !covers_window(first.timestamp, last.timestamp, settings.sustain_minutes * 60)) { return; }
         let error_start = timestamp.saturating_sub(settings.error_rate_sustain_minutes * 60);
         let error_requests = data.requests.iter().filter(|item| item.route == "/api/report" && item.timestamp >= error_start && item.timestamp <= timestamp).collect::<Vec<_>>();
         let http_errors = error_requests.iter().filter(|item| item.status >= 400).count();
-        let error_rate = if error_requests.len() >= 10 && error_requests.last().zip(error_requests.first()).is_some_and(|(last, first)| last.timestamp.saturating_sub(first.timestamp) >= settings.error_rate_sustain_minutes * 60) {
+        let error_rate = if error_requests.len() >= 10 && error_requests.last().zip(error_requests.first()).is_some_and(|(last, first)| covers_window(first.timestamp, last.timestamp, settings.error_rate_sustain_minutes * 60)) {
             Some(http_errors as f64 * 100.0 / error_requests.len() as f64)
         } else { None };
         let latency = quantile(&latency_requests.iter().map(|item| item.latency_ms).collect::<Vec<_>>(), 95).unwrap_or(0);
@@ -546,6 +566,7 @@ fn maintenance(state: &AdminState, now: u64) {
         data.requests.retain(|item| item.timestamp.saturating_add(RAW_RETENTION_SECS) >= now);
         data.server_aggregates.retain(|item| item.bucket_start.saturating_add(AGGREGATE_RETENTION_SECS) >= now);
         data.audit.retain(|event| event.timestamp.saturating_add(AUDIT_RETENTION_SECS) >= now);
+        data.auth_failures.retain(|_, (window_start, _)| now.saturating_sub(*window_start) <= 60);
         data.last_maintenance = now;
     }
     if let Ok(mut data) = state.data.lock() {
@@ -567,14 +588,30 @@ fn maintenance(state: &AdminState, now: u64) {
     }
 }
 
+// Les commandes synchrones s'exécutent sur le thread principal et figent la fenêtre :
+// la collecte système et les webhooks passent donc sur un thread bloquant dédié.
 #[tauri::command]
-fn get_local_metrics() -> LocalMetrics { collect_metrics() }
+async fn get_local_metrics() -> Result<LocalMetrics, String> {
+    tauri::async_runtime::spawn_blocking(collect_metrics).await.map_err(|_| "Lecture des mesures interrompue.".to_string())
+}
 
 #[tauri::command]
 fn get_clients(state: tauri::State<'_, AdminState>) -> Vec<ClientSnapshot> {
     state.clients.lock().map(|clients| clients.iter().map(|(id, client)| ClientSnapshot {
         device_id: id.clone(), metrics: client.metrics.clone(), last_seen: client.last_seen, online: client.online, source_ip: client.source_ip.clone(),
     }).collect()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Result<(), String> {
+    let removed = state.clients.lock().map_err(|_| "Liste des clients indisponible.".to_string())?.remove(&device_id);
+    let Some(client) = removed else { return Err("Ce poste n'est plus dans la liste.".into()); };
+    if let Ok(mut data) = state.data.lock() {
+        data.incidents.retain(|_, incident| incident.device_id != device_id);
+        data.buckets.remove(&device_id);
+        push_audit(&state.config_dir, &mut data, "client_forgotten", &device_id, &client.metrics.host_name, &client.source_ip, "Poste retiré de la liste par l'administrateur", now_secs());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -656,8 +693,12 @@ fn save_notification_settings(state: tauri::State<'_, AdminState>, settings: Not
 }
 
 #[tauri::command]
-fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<String, String> {
+async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<String, String> {
     let settings = state.data.lock().map_err(|_| "Réglages indisponibles.".to_string())?.settings.clone();
+    tauri::async_runtime::spawn_blocking(move || send_test_webhooks(&settings)).await.map_err(|_| "Test de notification interrompu.".to_string())?
+}
+
+fn send_test_webhooks(settings: &NotificationSettings) -> Result<String, String> {
     let mut sent = 0;
     if !settings.security_webhook.trim().is_empty() { post_webhook(&settings.security_webhook, "✅ Test de notification Veille-Parc · canal sécurité opérationnel.")?; sent += 1; }
     if !settings.offline_webhook.trim().is_empty() { post_webhook(&settings.offline_webhook, "✅ Test de notification Veille-Parc · canal déconnexions opérationnel.")?; sent += 1; }
@@ -684,7 +725,7 @@ fn start_receiver(state: Arc<AdminState>) {
                 tiny_http::Response::from_string("Not found").with_status_code(404)
             } else {
                 let expected = format!("Bearer {}", state.token);
-                let authorized = request.headers().iter().any(|header| header.field.equiv("Authorization") && header.value.as_str() == expected);
+                let authorized = request.headers().iter().any(|header| header.field.equiv("Authorization") && constant_time_eq(header.value.as_str().as_bytes(), expected.as_bytes()));
                 if !authorized {
                     state_code = 401;
                     let anomaly = if let Ok(mut data) = state.data.lock() {
@@ -700,10 +741,15 @@ fn start_receiver(state: Arc<AdminState>) {
                     } else { false };
                     if anomaly { notify(&state, "security", &format!("auth:{source_ip}"), format!("🔐 Veille-Parc · 5 codes d'association refusés en moins d'une minute depuis {source_ip}."), false); }
                     tiny_http::Response::from_string("Unauthorized").with_status_code(401)
+                } else if request.body_length().is_some_and(|length| length as u64 > MAX_REPORT_BYTES) {
+                    state_code = 413;
+                    tiny_http::Response::from_string("Report too large").with_status_code(413)
                 } else {
+                    // Lecture bornée : un client ne peut pas saturer la mémoire avec un corps sans Content-Length.
                     let mut body = String::new();
-                    let parsed = request.as_reader().read_to_string(&mut body).ok().and_then(|_| serde_json::from_str::<ClientReport>(&body).ok());
-                    match parsed.filter(|report| !report.device_id.trim().is_empty()) {
+                    let read = request.as_reader().take(MAX_REPORT_BYTES + 1).read_to_string(&mut body);
+                    let parsed = read.ok().filter(|size| (*size as u64) <= MAX_REPORT_BYTES).and_then(|_| serde_json::from_str::<ClientReport>(&body).ok());
+                    match parsed.filter(|report| !report.device_id.trim().is_empty() && report.device_id.len() <= 128) {
                         Some(report) => {
                             state_code = 200;
                             let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -767,8 +813,14 @@ fn main() {
             let config_dir = app.path().app_config_dir()?;
             fs::create_dir_all(&config_dir)?;
             let token_path = config_dir.join("client-token.txt");
-            let token = if token_path.exists() { fs::read_to_string(&token_path)?.trim().to_owned() }
-                else { let value = uuid::Uuid::new_v4().simple().to_string(); fs::write(&token_path, &value)?; value };
+            let existing = fs::read_to_string(&token_path).ok().map(|text| text.trim().to_owned()).filter(|value| value.len() >= 16);
+            let token = match existing {
+                Some(value) => {
+                    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)); }
+                    value
+                }
+                None => { let value = uuid::Uuid::new_v4().simple().to_string(); write_private(&token_path, value.as_bytes())?; value }
+            };
             let now = now_secs();
             let clients = Arc::new(Mutex::new(HashMap::new()));
             let data = Arc::new(Mutex::new(load_runtime(&config_dir, now)));
@@ -778,10 +830,47 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_local_metrics, get_clients, get_pairing_token, get_audit_events,
+            get_local_metrics, get_clients, forget_client, get_pairing_token, get_audit_events,
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
             get_notification_settings, save_notification_settings, send_test_notification
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantile_uses_nearest_rank() {
+        let values: Vec<u8> = (1..=100).collect();
+        assert_eq!(quantile(&values, 95), Some(95));
+        assert_eq!(quantile(&values, 99), Some(99));
+        assert_eq!(quantile(&[42u8], 95), Some(42));
+        assert_eq!(quantile::<u8>(&[], 95), None);
+    }
+
+    #[test]
+    fn window_coverage_tolerates_report_jitter() {
+        // Rapports toutes les ~5 s : le premier échantillon d'une fenêtre de 180 s arrive entre t-180 et t-175.
+        assert!(covers_window(1_000, 1_178, 180));
+        assert!(covers_window(1_000, 1_180, 180));
+        assert!(!covers_window(1_000, 1_100, 180));
+    }
+
+    #[test]
+    fn token_comparison() {
+        assert!(constant_time_eq(b"Bearer abc", b"Bearer abc"));
+        assert!(!constant_time_eq(b"Bearer abc", b"Bearer abd"));
+        assert!(!constant_time_eq(b"Bearer ", b"Bearer abc"));
+    }
+
+    #[test]
+    fn webhook_validation() {
+        assert!(validate_webhook("").is_ok());
+        assert!(validate_webhook("https://discord.com/api/webhooks/1/abc").is_ok());
+        assert!(validate_webhook("http://example.com/hook").is_err());
+        assert!(validate_webhook("pas une url").is_err());
+    }
 }

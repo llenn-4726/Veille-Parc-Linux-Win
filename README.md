@@ -41,4 +41,6 @@ L'application lit réellement le nom du PC, le système d'exploitation, l'occupa
 
 L'application admin écoute les rapports clients sur le port TCP `38741` et affiche un code d'association dans la section « Associer un client ». Le code est créé automatiquement au premier démarrage et conservé dans le dossier de configuration de l'application. Dans le pare-feu, n'autorise ce port que depuis le réseau local de confiance. Les rapports HTTP ne sont pas chiffrés : ne pas exposer ce port à Internet ou à un réseau public.
 
-Le client Linux se trouve dans `client-linux/`. Il envoie CPU, RAM, volumes, état réseau, IP/masque/MAC et temps de démarrage toutes les cinq secondes. Il ne collecte pas de fichiers ni de processus et ne recherche pas de machines sur le réseau. Après 15 secondes sans rapport, l'ordinateur apparaît déconnecté.
+Le client Linux se trouve dans `client-linux/`. Il envoie CPU, RAM, volumes, état réseau, IP/masque/MAC et temps de démarrage toutes les cinq secondes. Il ne collecte pas de fichiers ni de processus et ne recherche pas de machines sur le réseau. Après 15 secondes sans rapport, l'ordinateur apparaît déconnecté. Un poste hors ligne peut être retiré de la liste depuis ses détails (« Retirer ce poste de la liste ») ; il réapparaît s'il renvoie un rapport.
+
+Chaque client est identifié par son nom d'hôte suivi d'un identifiant aléatoire conservé localement : deux PC portant le même nom (salle clonée) apparaissent séparément.
