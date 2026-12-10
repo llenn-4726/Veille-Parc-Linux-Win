@@ -28,7 +28,7 @@ Les artefacts sont créés dans `src-tauri/target/release/bundle`. Il faut const
 
 ## État actuel
 
-L'application lit réellement le nom du PC, le système d'exploitation, l'occupation CPU/RAM, les volumes de disque (espace utilisé et restant), les adresses IP/masques/MAC des interfaces et le temps depuis le démarrage. Clique sur un PC pour développer ses détails réseau. Les informations locales sont actualisées toutes les quatre secondes.
+L'application lit réellement le nom du PC, le système d'exploitation, l'occupation CPU/RAM, les volumes de disque (espace utilisé et restant), les adresses IP/masques/MAC des interfaces et le temps depuis le démarrage. Clique sur un PC pour développer ses détails : graphique CPU/RAM des 30 dernières minutes, stockage et réseau. La recherche accepte un nom de PC ou une adresse IP. Les postes déjà vus sont conservés dans `clients.json` (dossier de configuration) et réapparaissent hors ligne au redémarrage de l'admin. Les informations locales sont actualisées toutes les quatre secondes.
 
 ## Journal, performances et alertes
 

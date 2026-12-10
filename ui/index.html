@@ -39,7 +39,7 @@
           <div class="alert-list" id="overviewAlerts"></div>
         </section>
         <section class="view" id="view-devices">
-          <div class="view-intro"><div><h2>Parc informatique</h2><p>Les ordinateurs clients apparaissent après leur association.</p></div><input id="search" type="search" placeholder="Rechercher un ordinateur…" aria-label="Rechercher un ordinateur" /></div>
+          <div class="view-intro"><div><h2>Parc informatique</h2><p>Les ordinateurs clients apparaissent après leur association.</p></div><input id="search" type="search" placeholder="Rechercher un nom ou une adresse IP…" aria-label="Rechercher un ordinateur" /></div>
           <div class="device-grid" id="allDevices"></div>
         </section>
         <section class="view" id="view-alerts">
@@ -53,7 +53,7 @@
         </section>
         <section class="view" id="view-audit">
           <div class="view-intro"><div><h2>Journal des sessions</h2><p>Connexions, déconnexions, refus du code d’association et notifications.</p></div><button class="secondary-button" id="refreshAudit" type="button">Actualiser</button></div>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>DATE / HEURE (UTC)</th><th>ÉVÉNEMENT</th><th>ORDINATEUR / SOURCE</th><th>ADRESSE IP</th><th>DÉTAIL</th></tr></thead><tbody id="auditRows"><tr><td colspan="5" class="table-empty">Chargement du journal…</td></tr></tbody></table></div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>DATE / HEURE</th><th>ÉVÉNEMENT</th><th>ORDINATEUR / SOURCE</th><th>ADRESSE IP</th><th>DÉTAIL</th></tr></thead><tbody id="auditRows"><tr><td colspan="5" class="table-empty">Chargement du journal…</td></tr></tbody></table></div>
           <p class="retention-note">Le journal local conserve les événements récents jusqu’à 90 jours. Les échecs de code répétés depuis une même IP déclenchent une alerte de sécurité.</p>
         </section>
         <section class="view" id="view-performance">
@@ -67,11 +67,11 @@
           <h3 class="table-heading">Ressources par ordinateur</h3>
           <div class="table-wrap"><table class="data-table"><thead><tr><th>ORDINATEUR</th><th>VERSION ADMIN</th><th>CPU P95 / P99</th><th>RAM P95 / P99</th><th>DISQUE P95 / P99</th><th>RÉCEPTION P95 / P99</th><th>ÉCHANTILLONS</th></tr></thead><tbody id="performanceRows"><tr><td colspan="7" class="table-empty">Aucune mesure reçue.</td></tr></tbody></table></div>
           <h3 class="table-heading">Historique agrégé · 15 minutes</h3>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>PÉRIODE (UTC)</th><th>ORDINATEUR</th><th>CPU P95 / P99</th><th>RAM P95 / P99</th><th>DISQUE P95 / P99</th><th>RAPPORTS</th></tr></thead><tbody id="aggregateRows"><tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr></tbody></table></div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>PÉRIODE</th><th>ORDINATEUR</th><th>CPU P95 / P99</th><th>RAM P95 / P99</th><th>DISQUE P95 / P99</th><th>RAPPORTS</th></tr></thead><tbody id="aggregateRows"><tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr></tbody></table></div>
           <h3 class="table-heading">Historique du récepteur HTTP · 15 minutes</h3>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>PÉRIODE (UTC)</th><th>ROUTE</th><th>REQUÊTES</th><th>4xx / 5xx</th><th>TAUX D’ERREUR</th><th>LATENCE P95 / P99</th></tr></thead><tbody id="serverAggregateRows"><tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr></tbody></table></div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>PÉRIODE</th><th>ROUTE</th><th>REQUÊTES</th><th>4xx / 5xx</th><th>TAUX D’ERREUR</th><th>LATENCE P95 / P99</th></tr></thead><tbody id="serverAggregateRows"><tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr></tbody></table></div>
           <h3 class="table-heading">Requêtes récentes · identifiants de trace</h3>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>DATE / HEURE (UTC)</th><th>ROUTE</th><th>HTTP</th><th>DURÉE</th><th>TRACE ID</th></tr></thead><tbody id="recentRequestRows"><tr><td colspan="5" class="table-empty">Aucune requête récente.</td></tr></tbody></table></div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>DATE / HEURE</th><th>ROUTE</th><th>HTTP</th><th>DURÉE</th><th>TRACE ID</th></tr></thead><tbody id="recentRequestRows"><tr><td colspan="5" class="table-empty">Aucune requête récente.</td></tr></tbody></table></div>
           <p class="retention-note">Mesures brutes : 24 h. Agrégats : 30 jours. Les percentiles CPU/RAM/disque décrivent les postes clients ; la latence P95/P99 correspond au traitement local du rapport reçu.</p>
         </section>
         <section class="view" id="view-notifications">
