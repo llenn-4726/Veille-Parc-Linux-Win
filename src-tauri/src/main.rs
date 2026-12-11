@@ -32,6 +32,9 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 const HISTORY_MAX_POINTS: usize = 360;
 const REPORT_INTERVAL_SECS: u64 = 5;
 const RECEIVER_PORT: u16 = 38741;
+/// Newest client version known to this console, by kind. A device that reports an older
+/// version, or none, is flagged as running an outdated agent.
+const AGENT_BASELINE: [(&str, &str); 3] = [("linux", "0.3.0"), ("windows", "0.4.0"), ("android", "1.1.0")];
 // Tolérance sur la durée couverte par la fenêtre d'alerte : les rapports arrivent toutes les ~5 s,
 // donc le premier échantillon tombe rarement pile au début de la fenêtre.
 const SUSTAIN_TOLERANCE_SECS: u64 = 2 * REPORT_INTERVAL_SECS;
@@ -63,6 +66,12 @@ struct LocalMetrics {
     battery_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     battery_charging: Option<bool>,
+    /// Client that sent the report ("linux", "windows", "android") and its version.
+    /// Absent in reports from clients older than 0.3.0 / 1.1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -351,6 +360,8 @@ struct MobileOverview {
     profiles: inventory::Profiles,
     /// Devices in planned maintenance, by device ID.
     maintenance: maintenance::Windows,
+    /// Newest known client version by kind ("linux", "windows", "android").
+    agent_baseline: HashMap<String, String>,
 }
 
 impl AdminState {
@@ -411,7 +422,7 @@ fn collect_metrics() -> LocalMetrics {
         cpu_percent, cpu_count: system.cpus().len(), ram_total_bytes, ram_used_bytes,
         ram_percent: percent(ram_used_bytes, ram_total_bytes), uptime_seconds: System::uptime(), disks,
         network: NetworkInfo { connected, interfaces },
-        device_kind: None, battery_percent: None, battery_charging: None,
+        device_kind: None, battery_percent: None, battery_charging: None, agent_kind: None, agent_version: None,
     }
 }
 
@@ -434,6 +445,16 @@ fn save_clients_if_dirty(state: &AdminState) {
     });
     if let Err(error) = saved { eprintln!("Enregistrement des postes impossible : {error}"); state.clients_dirty.store(true, Ordering::SeqCst); }
 }
+
+/// Keeps the agent kind and version only when they look like what our clients send.
+fn clean_agent_fields(metrics: &mut LocalMetrics) {
+    if metrics.agent_kind.as_deref().is_some_and(|kind| !AGENT_BASELINE.iter().any(|(known, _)| *known == kind)) { metrics.agent_kind = None; }
+    if metrics.agent_version.as_deref().is_some_and(|version| version.is_empty() || version.len() > 32 || !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))) {
+        metrics.agent_version = None;
+    }
+}
+
+fn agent_baseline() -> HashMap<String, String> { AGENT_BASELINE.iter().map(|(kind, version)| (kind.to_string(), version.to_string())).collect() }
 
 fn latest_disk_percent(metrics: &LocalMetrics) -> u8 {
     metrics.disks.iter().find(|disk| disk.mount_point == "/").or_else(|| metrics.disks.first()).map(|disk| disk.percent).unwrap_or(0)
@@ -1030,6 +1051,13 @@ fn get_metric_aggregates(state: tauri::State<'_, AdminState>, days: Option<u64>)
     Ok(state.data.lock().map(|data| data.aggregates.iter().filter(|item| item.bucket_start >= since).cloned().collect()).unwrap_or_default())
 }
 
+/// Newest known client version by kind, to flag outdated agents.
+#[tauri::command]
+fn get_agent_baseline(state: tauri::State<'_, AdminState>) -> Result<HashMap<String, String>, String> {
+    require_auth(&state)?;
+    Ok(agent_baseline())
+}
+
 #[tauri::command]
 fn get_mobile_access(state: tauri::State<'_, AdminState>) -> Result<MobileAccessInfo, String> {
     require_auth(&state)?;
@@ -1435,6 +1463,7 @@ fn mobile_overview(state: &AdminState, request: &tiny_http::Request, source_ip: 
         incidents: state.data.lock().map(|data| data.incidents.values().cloned().collect()).unwrap_or_default(),
         profiles: state.profiles.lock().map(|profiles| profiles.clone()).unwrap_or_default(),
         maintenance: state.maintenance.lock().map(|windows| windows.iter().filter(|(_, window)| window.active(now)).map(|(id, window)| (id.clone(), window.clone())).collect()).unwrap_or_default(),
+        agent_baseline: agent_baseline(),
     };
     match serde_json::to_string(&overview) { Ok(body) => (200, body), Err(_) => (500, r#"{"error":"unavailable"}"#.into()) }
 }
@@ -1471,7 +1500,8 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
             let read = request.as_reader().take(MAX_REPORT_BYTES + 1).read_to_string(&mut body);
             let parsed = read.ok().filter(|size| (*size as u64) <= MAX_REPORT_BYTES).and_then(|_| serde_json::from_str::<ClientReport>(&body).ok());
             match parsed.filter(|report| !report.device_id.trim().is_empty() && report.device_id.len() <= 128) {
-                Some(report) => {
+                Some(mut report) => {
+                    clean_agent_fields(&mut report.metrics);
                     state_code = 200;
                     let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     let report_device_id = report.device_id.clone();
@@ -1508,7 +1538,7 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
                             push_audit(&state.config_dir, &mut data, "client_connected", &report_device_id, &host_name, &source_ip, detail, now);
                         }
                         let sample = PerformanceSample {
-                            timestamp: now, trace_id: trace_id.clone(), route: route.clone(), app_version: env!("CARGO_PKG_VERSION").into(),
+                            timestamp: now, trace_id: trace_id.clone(), route: route.clone(), app_version: report.metrics.agent_version.clone().unwrap_or_default(),
                             device_id: report_device_id.clone(), host_name: host_name.clone(), cpu_percent: report.metrics.cpu_percent,
                             ram_percent: report.metrics.ram_percent, disk_percent: latest_disk_percent(&report.metrics), ingest_ms: elapsed,
                         };
@@ -1611,7 +1641,7 @@ fn main() {
             get_device_profiles, save_device_profile, get_incident_history,
             get_maintenance, start_maintenance, end_maintenance,
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
-            save_export, get_metric_aggregates
+            save_export, get_metric_aggregates, get_agent_baseline
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -1666,6 +1696,29 @@ mod tests {
             maintenance: Arc::new(Mutex::new(HashMap::new())),
             tickets: Arc::new(Mutex::new(tickets::Tickets::default())),
         })
+    }
+
+    #[test]
+    fn agent_version_is_kept_and_checked() {
+        let state = test_state();
+        let address = start_test_server(&state);
+        let with_agent = |kind: &str, version: &str| report_body("pc-a", "PCA").replacen("\"hostName\"", &format!("\"agentKind\":\"{kind}\",\"agentVersion\":\"{version}\",\"hostName\""), 1);
+        assert_eq!(post(address, &state.token, &with_agent("linux", "0.3.0")), 200);
+        let metrics = state.clients.lock().unwrap()["pc-a"].metrics.clone();
+        assert_eq!((metrics.agent_kind.as_deref(), metrics.agent_version.as_deref()), (Some("linux"), Some("0.3.0")));
+        assert!(state.data.lock().unwrap().samples.iter().any(|sample| sample.device_id == "pc-a" && sample.app_version == "0.3.0"));
+        // Unknown kinds and odd version strings are dropped, the report is still accepted.
+        assert_eq!(post(address, &state.token, &with_agent("toaster", "<script>")), 200);
+        let metrics = state.clients.lock().unwrap()["pc-a"].metrics.clone();
+        assert_eq!((metrics.agent_kind, metrics.agent_version), (None, None));
+    }
+
+    #[test]
+    fn agent_baseline_matches_the_linux_client() {
+        // The Linux client lives in this repository: its version must be the one the console expects.
+        let Ok(manifest) = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../client-linux/Cargo.toml")) else { return; };
+        let version = manifest.lines().find_map(|line| line.strip_prefix("version = \"")).and_then(|rest| rest.split('"').next()).unwrap();
+        assert_eq!(agent_baseline()["linux"], version);
     }
 
     #[test]

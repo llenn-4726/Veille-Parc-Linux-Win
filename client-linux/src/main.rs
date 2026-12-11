@@ -23,6 +23,8 @@ struct LocalMetrics {
     host_name: String, os_name: String, cpu_percent: u8, cpu_count: usize,
     ram_total_bytes: u64, ram_used_bytes: u64, ram_percent: u8,
     uptime_seconds: u64, disks: Vec<DiskInfo>, network: NetworkInfo,
+    /// Lets the console flag clients that need an update.
+    agent_kind: &'static str, agent_version: &'static str,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +62,7 @@ fn collect(system: &mut System) -> LocalMetrics {
         cpu_percent: system.global_cpu_usage().round().clamp(0.0,100.0) as u8, cpu_count: system.cpus().len(),
         ram_total_bytes, ram_used_bytes, ram_percent: percent(ram_used_bytes,ram_total_bytes), uptime_seconds: System::uptime(), disks,
         network: NetworkInfo { connected, interfaces },
+        agent_kind: "linux", agent_version: env!("CARGO_PKG_VERSION"),
     }
 }
 fn install_executable()->Result<PathBuf,String>{

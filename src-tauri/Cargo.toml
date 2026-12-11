@@ -1,6 +1,6 @@
 [package]
 name = "veille-parc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Tableau de bord de supervision du parc informatique"
 authors = ["Veille-Parc"]
 edition = "2021"
