@@ -6,10 +6,6 @@
   <img width="500" height="460" alt="Eco-tech logo: terminal planet and trees" src="https://github.com/user-attachments/assets/65b1cfd4-4fcb-43ab-8677-51bfb1f73802" />
 </p>
 
-<p align="center">
-  Une courte description de ton projet.
-</p>
-
 *[Version française](README.fr.md)*
 
 Cross-platform desktop application for monitoring the school's computer fleet. It uses a native Tauri 2 window, a JavaScript interface and a Rust backend. The interface is in English by default; French can be selected on the sign-in screen or in **Settings**.
