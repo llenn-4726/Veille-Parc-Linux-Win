@@ -11,7 +11,7 @@ export function humanDuration(seconds) {
   return t('dur.days', { d: Math.floor(value / 86_400), h: Math.floor((value % 86_400) / 3600) });
 }
 
-export function setupIncidents({ call, $, escapeHtml, inventory }) {
+export function setupIncidents({ call, $, escapeHtml, inventory, ticketsFor = () => [] }) {
   let records = [];
   let days = 30;
   const now = () => Math.floor(Date.now() / 1000);
@@ -31,13 +31,18 @@ export function setupIncidents({ call, $, escapeHtml, inventory }) {
     return records.filter((record) => (record.endedAt ?? now()) >= start && inventory.matches(deviceOf(record)));
   }
 
-  /** "3 incident(s) in 30 days · 2 h 05 min offline" for the device details. */
-  function statsFor(deviceId) {
+  /** Incidents of a device in the last 30 days and its time offline, in seconds. */
+  function statsData(deviceId) {
     const start = now() - 30 * 86_400;
     const list = records.filter((record) => deviceOf(record) === deviceId && (record.endedAt ?? now()) >= start);
-    if (!list.length) return t('incidents.deviceNone');
-    const offline = list.filter((record) => record.kind === 'offline').reduce((sum, record) => sum + durationOf(record), 0);
-    return t('incidents.deviceStats', { count: list.length, downtime: humanDuration(offline) });
+    const downtime = list.filter((record) => record.kind === 'offline').reduce((sum, record) => sum + durationOf(record), 0);
+    return { count: list.length, downtime };
+  }
+
+  /** "3 incident(s) in 30 days · 2 h 05 min offline" for the device details. */
+  function statsFor(deviceId) {
+    const { count, downtime } = statsData(deviceId);
+    return count ? t('incidents.deviceStats', { count, downtime: humanDuration(downtime) }) : t('incidents.deviceNone');
   }
 
   function render() {
@@ -77,12 +82,13 @@ export function setupIncidents({ call, $, escapeHtml, inventory }) {
       const state = record.endedAt == null
         ? `<span class="event-pill event-danger">${escapeHtml(t('resolution.open'))}</span>`
         : `<span class="event-pill">${escapeHtml(t(`resolution.${record.resolution}`))}</span>`;
+      const linked = ticketsFor(record.id).map((ticket) => ` <span class="ticket-number" title="${escapeHtml(ticket.problem)}">#${ticket.id}</span>`).join('');
       return `<tr><td>${escapeHtml(new Date(record.startedAt * 1000).toLocaleString(locale()))}</td><td><b>${escapeHtml(record.hostName)}</b></td>
         <td>${escapeHtml(inventory.groupOf(deviceOf(record)) || '—')}</td><td>${escapeHtml(typeLabel(record))}</td><td>${escapeHtml(peak)}</td>
-        <td>${escapeHtml(humanDuration(durationOf(record)))}${record.endedAt == null ? ` <span class="table-sub">${escapeHtml(t('incidents.ongoing'))}</span>` : ''}</td><td>${state}</td></tr>`;
+        <td>${escapeHtml(humanDuration(durationOf(record)))}${record.endedAt == null ? ` <span class="table-sub">${escapeHtml(t('incidents.ongoing'))}</span>` : ''}</td><td>${state}${linked}</td></tr>`;
     }).join('') : `<tr><td colspan="7" class="table-empty">${escapeHtml(t('incidents.none'))}</td></tr>`;
   }
 
   $('#incidentDays').addEventListener('change', (event) => { days = Number(event.target.value); refresh(); });
-  return { refresh, render, statsFor, records: () => records };
+  return { refresh, render, statsFor, statsData, visible, records: () => records };
 }
