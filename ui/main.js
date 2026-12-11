@@ -3,6 +3,7 @@ import { setupInventory } from './inventory.js';
 import { setupIncidents } from './incidents.js';
 import { setupMaintenance } from './maintenance.js';
 import { setupAgents } from './agents.js';
+import { setupTwoFactor } from './two-factor.js';
 import { setupTickets } from './tickets.js';
 import { setupExport, csvDate } from './csv-export.js';
 import { setupChannels } from './channels.js';
@@ -81,12 +82,15 @@ function renderAuth(message = '') {
   $('#authRule').hidden = !creating;
   $('#authForgotten').hidden = creating;
   $('#authConfirm').required = creating;
+  // With two-factor authentication, the code is asked with the password.
+  $('#authCodeField').hidden = creating || !auth.twoFactor;
+  $('#authCode').required = !creating && Boolean(auth.twoFactor);
   $('#authPassword').autocomplete = creating ? 'new-password' : 'current-password';
   if (message) $('#authStatus').textContent = message;
 }
 function showAuth(message = '') {
   document.body.classList.add('locked');
-  $('#authPassword').value = ''; $('#authConfirm').value = '';
+  $('#authPassword').value = ''; $('#authConfirm').value = ''; $('#authCode').value = '';
   $('#authStatus').textContent = '';
   renderAuth(message);
   setTimeout(() => ($('#authUsername').value ? $('#authPassword') : $('#authUsername')).focus(), 0);
@@ -97,6 +101,7 @@ function renderAccount() {
   $('#helloTitle').textContent = name ? t('overview.helloUser', { name }) : t('overview.hello');
   $('#accountHelp').textContent = t('settings.accountHelp', { name });
   $('#autoLockMinutes').value = auth.autoLockMinutes;
+  twoFactor.render();
 }
 async function openConsole() {
   auth = await invoke('get_auth_status');
@@ -111,10 +116,15 @@ async function submitAuth(event) {
   if (!auth.accountExists && password !== $('#authConfirm').value) { $('#authStatus').textContent = t('auth.passwordMismatch'); return; }
   const button = $('#authSubmit'); button.disabled = true; $('#authStatus').textContent = t('auth.working');
   try {
-    await invoke(auth.accountExists ? 'login' : 'create_admin_account', { username, password });
-    $('#authPassword').value = ''; $('#authConfirm').value = ''; $('#authStatus').textContent = '';
+    const code = $('#authCode').value;
+    await invoke(auth.accountExists ? 'login' : 'create_admin_account', auth.accountExists ? { username, password, code } : { username, password });
+    $('#authPassword').value = ''; $('#authConfirm').value = ''; $('#authCode').value = ''; $('#authStatus').textContent = '';
     await openConsole();
-  } catch (error) { $('#authStatus').textContent = errorText(error); }
+  } catch (error) {
+    // 2FA turned on since this screen was shown: ask for the code.
+    if (String(error) === 'error.totpRequired') { auth.twoFactor = true; renderAuth(); $('#authCode').focus(); }
+    $('#authStatus').textContent = errorText(error);
+  }
   finally { button.disabled = false; }
 }
 async function lockConsole() {
@@ -338,6 +348,7 @@ const ticketsUi = setupTickets({ call, $, escapeHtml, inventory, toast, devices:
 const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory, ticketsFor: (recordId) => ticketsUi.forIncident(recordId) });
 const exporter = setupExport({ call, toast });
 const agents = setupAgents({ call, escapeHtml });
+const twoFactor = setupTwoFactor({ call, $, escapeHtml, getAuth: () => auth, refreshAuth: async () => { auth = await invoke('get_auth_status'); twoFactor.render(); } });
 let notificationSettings = null;
 const channelsUi = setupChannels({
   call,
