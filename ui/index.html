@@ -38,6 +38,7 @@
           <button class="nav-item active" data-view="overview"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><i data-i18n="nav.overview">Overview</i></button>
           <button class="nav-item" data-view="devices"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/></svg><i data-i18n="nav.devices">Computers</i> <b id="menuDeviceCount">1</b></button>
           <button class="nav-item" data-view="alerts"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2H4.5z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg><i data-i18n="nav.alerts">Alerts</i> <b id="menuAlertCount" class="alert-count">0</b></button>
+          <button class="nav-item" data-view="tickets"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.2 5.2l-6 6a1.4 1.4 0 0 0 2 2l6-6a4 4 0 0 0 5.2-5.2l-2.4 2.4-2.1-.5-.5-2.1z"/></svg><i data-i18n="nav.tickets">Interventions</i> <b id="menuTicketCount" class="ticket-count" hidden>0</b></button>
           <button class="nav-item" data-view="pairing"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg><i data-i18n="nav.pairing">Pair a client</i></button>
           <button class="nav-item" data-view="audit"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r=".8"/><circle cx="4" cy="12" r=".8"/><circle cx="4" cy="18" r=".8"/></svg><i data-i18n="nav.audit">Activity log</i></button>
           <button class="nav-item" data-view="performance"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><i data-i18n="nav.performance">Performance</i></button>
@@ -68,7 +69,7 @@
         </section>
 
         <section class="view" id="view-devices">
-          <div class="view-intro"><div><h2 data-i18n="devices.title"></h2><p data-i18n="devices.subtitle"></p></div><div class="list-controls"><select class="group-filter" data-i18n-aria="groups.filterLabel"></select><input id="search" type="search" data-i18n-placeholder="devices.search" data-i18n-aria="devices.searchLabel" /></div></div>
+          <div class="view-intro"><div><h2 data-i18n="devices.title"></h2><p data-i18n="devices.subtitle"></p></div><div class="list-controls"><select class="group-filter" data-i18n-aria="groups.filterLabel"></select><input id="search" type="search" data-i18n-placeholder="devices.search" data-i18n-aria="devices.searchLabel" /><button class="secondary-button" id="exportDevices" type="button" data-i18n="export.csv"></button></div></div>
           <div class="device-grid" id="allDevices"></div>
         </section>
 
@@ -78,10 +79,13 @@
 
           <div class="section-heading alerts-heading">
             <div><h2 data-i18n="incidents.title"></h2><p data-i18n="incidents.subtitle"></p></div>
-            <select id="incidentDays" class="language-select period-select" data-i18n-aria="incidents.periodLabel">
-              <option value="7" data-i18n="incidents.days7"></option><option value="30" selected data-i18n="incidents.days30"></option>
-              <option value="90" data-i18n="incidents.days90"></option><option value="366" data-i18n="incidents.days365"></option>
-            </select>
+            <div class="list-controls">
+              <select id="incidentDays" class="language-select period-select" data-i18n-aria="incidents.periodLabel">
+                <option value="7" data-i18n="incidents.days7"></option><option value="30" selected data-i18n="incidents.days30"></option>
+                <option value="90" data-i18n="incidents.days90"></option><option value="366" data-i18n="incidents.days365"></option>
+              </select>
+              <button class="secondary-button" id="exportIncidents" type="button" data-i18n="export.csv"></button>
+            </div>
           </div>
           <div class="perf-summary incident-summary" id="incidentSummary"></div>
           <h3 class="table-heading" data-i18n="incidents.byDevice"></h3>
@@ -89,6 +93,20 @@
           <h3 class="table-heading" data-i18n="incidents.all"></h3>
           <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="incidents.start"></th><th data-i18n="perf.computer"></th><th data-i18n="inventory.location"></th><th data-i18n="incidents.type"></th><th data-i18n="incidents.peak"></th><th data-i18n="incidents.duration"></th><th data-i18n="incidents.resolution"></th></tr></thead><tbody id="incidentRows"></tbody></table></div>
           <p class="retention-note" data-i18n="incidents.retention"></p>
+        </section>
+
+        <section class="view" id="view-tickets">
+          <div class="view-intro"><div><h2 data-i18n="tickets.title"></h2><p data-i18n="tickets.subtitle"></p></div>
+            <div class="list-controls">
+              <select class="group-filter" data-i18n-aria="groups.filterLabel"></select>
+              <select id="ticketStatusFilter" class="language-select period-select" data-i18n-aria="tickets.statusLabel">
+                <option value="open" selected data-i18n="tickets.filterOpen"></option><option value="closed" data-i18n="tickets.filterClosed"></option><option value="all" data-i18n="tickets.filterAll"></option>
+              </select>
+              <button class="secondary-button" id="exportTickets" type="button" data-i18n="export.csv"></button>
+              <button class="primary-button" id="ticketNew" type="button" data-i18n="tickets.new"></button>
+            </div>
+          </div>
+          <div class="ticket-list" id="ticketList"></div>
         </section>
 
         <section class="view" id="view-pairing">
@@ -123,7 +141,7 @@
         </section>
 
         <section class="view" id="view-performance">
-          <div class="view-intro"><div><h2 data-i18n="perf.title"></h2><p data-i18n="perf.subtitle"></p></div><button class="secondary-button" id="refreshPerformance" type="button" data-i18n="audit.refresh"></button></div>
+          <div class="view-intro"><div><h2 data-i18n="perf.title"></h2><p data-i18n="perf.subtitle"></p></div><div class="list-controls"><select id="metricDays" class="language-select period-select" data-i18n-aria="export.metricsPeriod"><option value="1" data-i18n="export.day1"></option><option value="7" selected data-i18n="incidents.days7"></option><option value="30" data-i18n="incidents.days30"></option></select><button class="secondary-button" id="exportMetrics" type="button" data-i18n="export.metrics"></button><button class="secondary-button" id="refreshPerformance" type="button" data-i18n="audit.refresh"></button></div></div>
           <div class="perf-summary">
             <article><span data-i18n="perf.p95"></span><strong id="apiP95">—</strong><small data-i18n="perf.latencyHint"></small></article>
             <article><span data-i18n="perf.p99"></span><strong id="apiP99">—</strong><small data-i18n="perf.latencyHint"></small></article>
@@ -197,7 +215,7 @@
         <footer data-i18n="footer"></footer>
       </main>
     </div>
-    <!-- Guided setup of one notification channel (Discord, WhatsApp…). -->
+    <!-- Location and inventory record of one device. -->
     <dialog id="inventoryDialog" class="channel-dialog">
       <form id="inventoryForm" autocomplete="off">
         <div class="channel-dialog-head"><h3 id="inventoryTitle"></h3></div>
@@ -219,6 +237,43 @@
       </form>
     </dialog>
 
+    <!-- Planned maintenance of one device. -->
+    <dialog id="maintenanceDialog" class="channel-dialog small-dialog">
+      <form id="maintenanceForm" autocomplete="off">
+        <div class="channel-dialog-head"><h3 id="maintenanceTitle"></h3></div>
+        <p class="settings-help" data-i18n="maintenance.dialogHelp"></p>
+        <label class="setting-field"><span data-i18n="maintenance.duration"></span>
+          <select id="maintenanceDuration">
+            <option value="60" data-i18n="maintenance.hour1"></option><option value="240" data-i18n="maintenance.hours4"></option>
+            <option value="480" data-i18n="maintenance.hours8"></option><option value="1440" data-i18n="maintenance.day1"></option>
+            <option value="10080" data-i18n="maintenance.week1"></option><option value="0" data-i18n="maintenance.untilEndedOption"></option>
+          </select></label>
+        <label class="setting-field"><span data-i18n="maintenance.reason"></span><input id="maintenanceReason" maxlength="200" data-i18n-placeholder="maintenance.reasonHint" /></label>
+        <p id="maintenanceStatus" class="channel-status status-error" role="status"></p>
+        <div class="settings-actions">
+          <button class="primary-button" type="submit" data-i18n="maintenance.start"></button>
+          <button class="secondary-button" type="button" id="maintenanceCancel" data-i18n="channel.cancel"></button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Intervention ticket: new, edit or close. -->
+    <dialog id="ticketDialog" class="channel-dialog">
+      <form id="ticketForm" autocomplete="off">
+        <div class="channel-dialog-head"><h3 id="ticketTitle"></h3></div>
+        <p class="settings-help" id="ticketLinked" data-i18n="tickets.linkedHelp"></p>
+        <label class="setting-field" id="ticketDeviceField"><span data-i18n="tickets.device"></span><select id="ticketDevice"></select></label>
+        <label class="setting-field"><span data-i18n="tickets.problem"></span><input id="ticketProblem" maxlength="200" required data-i18n-placeholder="tickets.problemHint" /></label>
+        <label class="setting-field"><span id="ticketActionLabel"></span><textarea id="ticketAction" rows="4" maxlength="4000" data-i18n-placeholder="tickets.actionHint"></textarea></label>
+        <p id="ticketStatus" class="channel-status status-error" role="status"></p>
+        <div class="settings-actions">
+          <button class="primary-button" type="submit" id="ticketSubmit"></button>
+          <button class="secondary-button" type="button" id="ticketCancel" data-i18n="channel.cancel"></button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Guided setup of one notification channel (Discord, WhatsApp…). -->
     <dialog id="channelDialog" class="channel-dialog">
       <form id="channelForm" autocomplete="off">
         <div class="channel-dialog-head"><span id="channelDialogIcon"></span><h3 id="channelDialogTitle"></h3></div>
@@ -241,5 +296,6 @@
       </form>
     </dialog>
     <script type="module" src="/main.js"></script>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   </body>
 </html>

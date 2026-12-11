@@ -114,6 +114,13 @@ impl History {
         changed
     }
 
+    /// ID of the open incident with this key, or else of the latest one.
+    pub fn latest_id(&self, key: &str) -> Option<String> {
+        let mut matching = self.records.iter().rev().filter(|record| record.key == key);
+        let latest = matching.clone().next().map(|record| record.id.clone());
+        matching.find(|record| record.ended_at.is_none()).map(|record| record.id.clone()).or(latest)
+    }
+
     /// Incidents that started or were still open in the last `since` seconds, newest first.
     pub fn recent(&self, now: u64, since: u64) -> Vec<IncidentRecord> {
         let start = now.saturating_sub(since);

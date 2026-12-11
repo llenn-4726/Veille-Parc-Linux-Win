@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { setupInventory } from './inventory.js';
 import { setupIncidents } from './incidents.js';
+import { setupMaintenance } from './maintenance.js';
+import { setupTickets } from './tickets.js';
+import { setupExport, csvDate } from './csv-export.js';
 import { setupChannels } from './channels.js';
 import { t, setLanguage, getLanguage, languages, locale, translateMessage, translateDetail, applyTranslations } from './i18n.js';
 
@@ -63,7 +66,7 @@ async function changeLanguage(code) {
 function refreshDynamicText() {
   $('#pageTitle').textContent = t(titles[currentView] || titles.overview);
   if (!auth.authenticated) renderAuth();
-  else { inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); }
+  else { inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); }
 }
 
 // ---------- Admin account ----------
@@ -99,7 +102,7 @@ async function openConsole() {
   document.body.classList.remove('locked');
   renderAccount();
   showView(currentView);
-  refreshLocal(); refreshClients(); loadToken(); incidentsUi.refresh();
+  refreshLocal(); refreshClients(); loadToken(); incidentsUi.refresh(); ticketsUi.load();
 }
 async function submitAuth(event) {
   event.preventDefault();
@@ -143,6 +146,13 @@ async function changePassword(event) {
     setStatus('#passwordStatus', t('settings.passwordChanged'));
   } catch (error) { setStatus('#passwordStatus', errorText(error), true); }
 }
+let toastTimer = null;
+/** Short message at the bottom of the window (export saved, action refused…). */
+function toast(message, isError = false) {
+  const box = $('#toast');
+  box.textContent = message; box.className = `toast${isError ? ' toast-error' : ''}`; box.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { box.hidden = true; }, 10_000);
+}
 function setStatus(selector, message, isError = false) { const status = $(selector); status.textContent = message; status.className = isError ? 'status-error' : 'status-ok'; }
 
 // ---------- Devices ----------
@@ -173,29 +183,54 @@ function deviceCard(device) {
     : t('device.remoteSubtitle', { os: metrics.osName, seconds: Math.max(0, now() - device.lastSeen) });
   const drives = metrics.disks.length ? metrics.disks.map((volume) => `<div class="detail-volume"><span><b>${escapeHtml(volume.mountPoint || volume.name)}</b><br>${escapeHtml(t('device.used', { used: bytes(volume.usedBytes), total: bytes(volume.totalBytes) }))}</span><span>${escapeHtml(t('device.left', { free: bytes(volume.totalBytes - volume.usedBytes) }))}</span></div>`).join('') : `<div class="detail-volume">${t('device.noVolume')}</div>`;
   const network = metrics.network.interfaces.length ? metrics.network.interfaces.map((address) => `<div class="network-item"><b>${escapeHtml(address.name)} · ${t('device.ip')}</b>${escapeHtml(address.ip)}</div><div class="network-item"><b>${t('device.netmask')}</b>${escapeHtml(address.netmask)}</div><div class="network-item"><b>${t('device.mac')}</b>${escapeHtml(address.mac)}</div>`).join('') : `<div class="network-item">${t('device.noInterface')}</div>`;
-  const forget = `<div class="details-actions"><button class="secondary-button" type="button" data-edit-inventory="${escapeHtml(device.id)}" data-host="${escapeHtml(metrics.hostName)}">${t('inventory.edit')}</button>${!device.local && !device.online ? `<button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">${t('device.forget')}</button>` : ''}</div>`;
-  return `<article class="device-card ${device.online ? '' : 'offline'}">
+  const inMaintenance = !device.local && maintenanceUi.isActive(device.id);
+  const status = device.online ? `<div class="device-status on">${t('device.online')}</div>` : inMaintenance ? `<div class="device-status maint">${t('maintenance.status')}</div>` : `<div class="device-status off">${t('device.offline')}</div>`;
+  const forget = `<div class="details-actions"><button class="secondary-button" type="button" data-edit-inventory="${escapeHtml(device.id)}" data-host="${escapeHtml(metrics.hostName)}">${t('inventory.edit')}</button>${device.local ? '' : maintenanceUi.button(device.id, metrics.hostName)}${!device.local && !device.online ? `<button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">${t('device.forget')}</button>` : ''}</div>`;
+  return `<article class="device-card ${device.online || inMaintenance ? '' : 'offline'}">
     <div class="device-card-head" role="button" tabindex="0" data-device="${escapeHtml(device.id)}" aria-expanded="${isExpanded}">
-      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}${inventory.headTags(device.id)}${phone ? ` <span class="local-tag phone-tag">${t('device.phone')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
-      <div class="device-status ${device.online ? 'on' : 'off'}">${device.online ? t('device.online') : t('device.offline')}</div>
+      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}${inventory.headTags(device.id)}${device.local || !device.online ? '' : maintenanceUi.headTag(device.id)}${phone ? ` <span class="local-tag phone-tag">${t('device.phone')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
+      ${status}
     </div>
     <div class="metrics">${phone
       ? (metrics.batteryPercent == null ? textMetric(t('device.battery'), '—') : percentBar(`${t('device.battery')}${metrics.batteryCharging ? ` · ${t('device.charging')}` : ''}`, metrics.batteryPercent, '#2e8b57'))
       : percentBar(t('device.cpu'), metrics.cpuPercent, '#438be0')}${percentBar(t('device.ram'), metrics.ramPercent, '#7b68c9')}${percentBar(phone ? t('device.storageShort') : t('device.disk'), disk.percent, '#e4a33b')}</div>
     <div class="volume-summary">${escapeHtml(t('device.volumes', { count: metrics.disks.length, free: bytes(disk.totalBytes - disk.usedBytes), mount: disk.mountPoint || disk.name }))}</div>
-    ${isExpanded ? `<div class="device-details"><div class="details-title">${t('device.recentActivity')}</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">${t('device.storage')}</div>${drives}<div class="details-title" style="margin-top:16px">${t('device.network')}</div><div class="network-details">${network}</div>${inventory.detailsHtml(device.id, incidentsUi.statsFor(device.id))}${forget}</div>` : ''}
+    ${isExpanded ? `<div class="device-details"><div class="details-title">${t('device.recentActivity')}</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">${t('device.storage')}</div>${drives}<div class="details-title" style="margin-top:16px">${t('device.network')}</div><div class="network-details">${network}</div>${inventory.detailsHtml(device.id, incidentsUi.statsFor(device.id))}${maintenanceUi.detailsHtml(device.id)}${ticketsUi.deviceHtml(device.id, metrics.hostName)}${forget}</div>` : ''}
   </article>`;
 }
 function alerts() {
   const items = [];
   if (localMetrics && !localMetrics.network.connected) items.push({ id: 'local', name: localMetrics.hostName, message: t('alerts.adminNoNetwork'), age: t('alerts.now') });
-  for (const client of clients) if (!client.online) items.push({ id: client.deviceId, name: client.metrics.hostName, message: t('alerts.silent', { seconds: Math.max(0, now() - client.lastSeen) }), age: t('alerts.toCheck') });
-  for (const incident of incidents) items.push({ id: incident.deviceId || 'local', name: incident.hostName, message: t('alerts.incident', { metric: t(`metric.${incident.metric}`), value: number(incident.value, 2), unit: incident.unit, duration: duration(Math.max(0, now() - incident.startedAt)) }), age: t('alerts.performance') });
+  // Devices in planned maintenance raise no outage or performance alert.
+  for (const client of clients) {
+    if (client.online || maintenanceUi.isActive(client.deviceId)) continue;
+    items.push({ id: client.deviceId, key: `offline:${client.deviceId}`, name: client.metrics.hostName, message: t('alerts.silent', { seconds: Math.max(0, now() - client.lastSeen) }), age: t('alerts.toCheck'), problem: t('tickets.fromOffline') });
+  }
+  for (const incident of incidents) {
+    if (incident.deviceId && maintenanceUi.isActive(incident.deviceId)) continue;
+    const metric = t(`metric.${incident.metric}`);
+    items.push({ id: incident.deviceId || 'local', key: incident.key, name: incident.hostName, message: t('alerts.incident', { metric, value: number(incident.value, 2), unit: incident.unit, duration: duration(Math.max(0, now() - incident.startedAt)) }), age: t('alerts.performance'), problem: t('tickets.fromIncident', { metric, value: number(incident.value, 1), unit: incident.unit }) });
+  }
   return items;
 }
+const alertsByKey = new Map();
 function renderAlerts(target, filtered = false) {
   const items = alerts().filter((item) => !filtered || inventory.matches(item.id));
-  target.innerHTML = items.length ? items.map((item) => `<div class="alert-item"><span class="alert-symbol" aria-hidden="true"></span><div><b>${escapeHtml(item.name)}</b><br>${escapeHtml(item.message)}</div><span class="alert-time">${escapeHtml(item.age)}</span></div>`).join('') : `<div class="no-alerts">${t('alerts.none')}</div>`;
+  // The full alert list links each alert to its intervention ticket, or offers to open one.
+  const ticketButton = (item) => {
+    if (!filtered || !item.key) return '';
+    alertsByKey.set(item.key, item);
+    const ticket = ticketsUi.openForAlert(item.key);
+    return ticket ? `<button class="link-button" type="button" data-goto="tickets">${escapeHtml(t('tickets.linked', { id: ticket.id }))}</button>`
+      : `<button class="link-button" type="button" data-alert-ticket="${escapeHtml(item.key)}">${escapeHtml(t('tickets.fromAlertButton'))}</button>`;
+  };
+  target.innerHTML = items.length ? items.map((item) => `<div class="alert-item"><span class="alert-symbol" aria-hidden="true"></span><div><b>${escapeHtml(item.name)}</b><br>${escapeHtml(item.message)}</div><div class="alert-side"><span class="alert-time">${escapeHtml(item.age)}</span>${ticketButton(item)}</div></div>`).join('') : `<div class="no-alerts">${t('alerts.none')}</div>`;
+}
+/** Devices shown in the "Computers" view: location filter and search. */
+function visibleDevices(devices = allDevices()) {
+  const query = ($('#search')?.value || '').trim().toLocaleLowerCase();
+  const matches = (device) => [device.metrics.hostName, device.sourceIp || '', ...device.metrics.network.interfaces.map((entry) => entry.ip)].some((value) => value.toLocaleLowerCase().includes(query));
+  return devices.filter((device) => (!query || matches(device)) && inventory.matches(device.id));
 }
 function render() {
   if (!auth.authenticated) return;
@@ -204,9 +239,7 @@ function render() {
   $('#menuDeviceCount').textContent = devices.length; $('#menuAlertCount').textContent = issueCount;
   $('#updated').textContent = localMetrics ? t('overview.updatedAt', { time: new Date().toLocaleTimeString(locale()) }) : t('overview.refreshing');
   $('#overviewDevices').innerHTML = devices.slice(0, 2).map(deviceCard).join('') || `<div class="empty-state">${t('overview.readingAdmin')}</div>`;
-  const query = ($('#search')?.value || '').trim().toLocaleLowerCase();
-  const matches = (device) => [device.metrics.hostName, device.sourceIp || '', ...device.metrics.network.interfaces.map((entry) => entry.ip)].some((value) => value.toLocaleLowerCase().includes(query));
-  const visible = devices.filter((device) => (!query || matches(device)) && inventory.matches(device.id));
+  const visible = visibleDevices(devices);
   $('#allDevices').innerHTML = visible.map(deviceCard).join('') || `<div class="empty-state">${t('devices.noMatch')}</div>`;
   renderAlerts($('#overviewAlerts')); renderAlerts($('#allAlerts'), true);
   if (currentView === 'alerts') incidentsUi.render();
@@ -230,7 +263,7 @@ async function refreshLocal() {
 }
 async function refreshClients() {
   if (!auth.authenticated) return;
-  try { clients = await call('get_clients'); incidents = await call('get_active_incidents'); await inventory.load(); await refreshHistories(); render(); }
+  try { clients = await call('get_clients'); incidents = await call('get_active_incidents'); await inventory.load(); await maintenanceUi.load(); await refreshHistories(); render(); }
   catch (error) { if (auth.authenticated) showError(t('error.readClients', { error: errorText(error) })); }
 }
 async function loadToken() { try { $('#token').textContent = await call('get_pairing_token'); } catch { $('#token').textContent = t('pairing.unavailable'); } loadMobileAccess(); }
@@ -295,8 +328,11 @@ async function refreshPerformance() {
 
 // ---------- Notifications ----------
 
-const inventory = setupInventory({ call, $, escapeHtml, onChange: () => { render(); incidentsUi.render(); } });
-const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory });
+const inventory = setupInventory({ call, $, escapeHtml, onChange: () => { render(); incidentsUi.render(); ticketsUi.render(); } });
+const maintenanceUi = setupMaintenance({ call, $, escapeHtml, toast, onChange: () => { render(); incidentsUi.refresh(); } });
+const ticketsUi = setupTickets({ call, $, escapeHtml, inventory, toast, devices: () => allDevices().map((device) => ({ id: device.id, name: device.metrics.hostName })), onChange: () => { render(); incidentsUi.render(); } });
+const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory, ticketsFor: (recordId) => ticketsUi.forIncident(recordId) });
+const exporter = setupExport({ call, toast });
 let notificationSettings = null;
 const channelsUi = setupChannels({
   call,
@@ -324,9 +360,62 @@ async function testNotifications() {
   try { await channelsUi.testAll($('#testAllResult')); } finally { button.disabled = false; }
 }
 
+// ---------- CSV exports ----------
+// Each export follows what the view shows: location filter, search, period, ticket status.
+
+function exportDevices() {
+  const header = [t('csv.name'), t('csv.deviceId'), t('csv.kind'), t('csv.system'), t('csv.status'), t('csv.lastReport'), t('csv.ip'), 'CPU %', 'RAM %', t('csv.diskPercent'), t('csv.batteryPercent'),
+    t('inventory.location'), t('inventory.owner'), t('inventory.number'), t('inventory.purchase'), t('inventory.warranty'), t('inventory.notes'), t('csv.incidents30'), t('csv.offline30')];
+  const rows = visibleDevices().map((device) => {
+    const { metrics } = device;
+    const profile = inventory.profiles()[device.id] || {};
+    const stats = incidentsUi.statsData(device.id);
+    const phone = metrics.deviceKind === 'phone';
+    const status = device.online ? t('device.online') : !device.local && maintenanceUi.isActive(device.id) ? t('maintenance.status') : t('device.offline');
+    const ip = device.sourceIp || metrics.network.interfaces.find((entry) => /^\d{1,3}(\.\d{1,3}){3}$/.test(entry.ip))?.ip || '';
+    return [metrics.hostName, device.id, t(phone ? 'csv.phone' : 'csv.computer'), metrics.osName, status, csvDate(device.lastSeen), ip,
+      phone ? null : metrics.cpuPercent, metrics.ramPercent, diskMain(metrics).percent, metrics.batteryPercent ?? null,
+      profile.group, profile.owner, profile.inventoryNumber, profile.purchaseDate, profile.warrantyEnd, profile.notes, stats.count, Math.round(stats.downtime / 60)];
+  });
+  exporter.save('devices', header, rows, $('#exportDevices'));
+}
+
+function exportIncidents() {
+  const header = [t('incidents.start'), t('csv.end'), t('csv.durationMinutes'), t('csv.deviceId'), t('csv.name'), t('inventory.location'), t('incidents.type'), t('csv.worstValue'), t('csv.threshold'), t('csv.unit'), t('incidents.resolution'), t('csv.tickets')];
+  const rows = incidentsUi.visible().map((record) => [
+    csvDate(record.startedAt), csvDate(record.endedAt), Math.round(((record.endedAt ?? now()) - record.startedAt) / 60), record.deviceId, record.hostName,
+    inventory.groupOf(record.deviceId || 'local'), record.kind === 'offline' ? t('incidents.offline') : t(`metric.${record.metric}`),
+    record.kind === 'offline' ? null : record.peak, record.kind === 'offline' ? null : record.threshold, record.unit,
+    record.endedAt == null ? t('resolution.open') : t(`resolution.${record.resolution}`), ticketsUi.forIncident(record.id).map((ticket) => `#${ticket.id}`).join(' ')]);
+  exporter.save('incidents', header, rows, $('#exportIncidents'));
+}
+
+async function exportMetrics() {
+  const button = $('#exportMetrics');
+  let list;
+  try { list = await call('get_metric_aggregates', { days: Number($('#metricDays').value) }); }
+  catch (error) { toast(errorText(error), true); return; }
+  const header = [t('csv.periodStart'), t('csv.deviceId'), t('csv.name'), t('inventory.location'), t('csv.samples'), 'CPU P95 %', 'CPU P99 %', 'RAM P95 %', 'RAM P99 %', t('csv.diskP95'), t('csv.diskP99'), t('csv.ingestP95')];
+  const rows = list.map((item) => [csvDate(item.bucketStart), item.deviceId, item.hostName, inventory.groupOf(item.deviceId), item.sampleCount,
+    item.cpuP95, item.cpuP99, item.ramP95, item.ramP99, item.diskP95, item.diskP99, item.ingestMsP95]);
+  exporter.save('metrics', header, rows, button);
+}
+
+function exportTickets() {
+  const header = [t('csv.ticket'), t('csv.status'), t('csv.opened'), t('csv.openedBy'), t('csv.closed'), t('csv.closedBy'), t('csv.deviceId'), t('csv.name'), t('inventory.location'), t('tickets.problem'), t('tickets.action'), t('csv.alert')];
+  const rows = ticketsUi.visible().map((ticket) => [ticket.id, t(ticket.status === 'open' ? 'tickets.statusOpen' : 'tickets.statusClosed'), csvDate(ticket.createdAt), ticket.createdBy,
+    csvDate(ticket.closedAt), ticket.closedBy, ticket.deviceId, ticket.hostName, inventory.groupOf(ticket.deviceId), ticket.problem, ticket.action, ticket.incidentKey]);
+  exporter.save('tickets', header, rows, $('#exportTickets'));
+}
+
+$('#exportDevices').addEventListener('click', exportDevices);
+$('#exportIncidents').addEventListener('click', exportIncidents);
+$('#exportMetrics').addEventListener('click', exportMetrics);
+$('#exportTickets').addEventListener('click', exportTickets);
+
 // ---------- Navigation and start-up ----------
 
-const titles = { overview: 'nav.overview', devices: 'nav.devices', alerts: 'alerts.title', pairing: 'nav.pairing', audit: 'audit.title', performance: 'nav.performance', notifications: 'nav.notifications', settings: 'nav.settings' };
+const titles = { overview: 'nav.overview', devices: 'nav.devices', alerts: 'alerts.title', tickets: 'tickets.title', pairing: 'nav.pairing', audit: 'audit.title', performance: 'nav.performance', notifications: 'nav.notifications', settings: 'nav.settings' };
 function showView(name) {
   currentView = titles[name] ? name : 'overview';
   document.querySelectorAll('.view').forEach((view) => view.classList.toggle('active', view.id === `view-${currentView}`));
@@ -337,14 +426,23 @@ function showView(name) {
   if (currentView === 'notifications') loadNotificationSettings();
   if (currentView === 'pairing') loadToken();
   if (currentView === 'alerts') incidentsUi.refresh();
+  if (currentView === 'tickets') ticketsUi.load();
 }
 function toggleDevice(id) { expanded.has(id) ? expanded.delete(id) : expanded.add(id); render(); refreshHistories().then(render); }
 
 document.querySelectorAll('.nav-item').forEach((item) => item.addEventListener('click', () => showView(item.dataset.view)));
-document.querySelectorAll('[data-goto]').forEach((item) => item.addEventListener('click', () => showView(item.dataset.goto)));
+document.addEventListener('click', (event) => { const target = event.target.closest('[data-goto]'); if (target) showView(target.dataset.goto); });
+$('#allAlerts').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-alert-ticket]'); if (!button) return;
+  const item = alertsByKey.get(button.dataset.alertTicket); if (!item) return;
+  ticketsUi.openNew({ deviceId: item.id, hostName: item.name, problem: item.problem, incidentKey: item.key });
+});
 document.querySelectorAll('.device-grid').forEach((grid) => grid.addEventListener('click', (event) => {
   const forget = event.target.closest('[data-forget]'); if (forget) { forgetClient(forget.dataset.forget); return; }
   const edit = event.target.closest('[data-edit-inventory]'); if (edit) { inventory.openEditor(edit.dataset.editInventory, edit.dataset.host); return; }
+  const start = event.target.closest('[data-start-maintenance]'); if (start) { maintenanceUi.openDialog(start.dataset.startMaintenance, start.dataset.host); return; }
+  const end = event.target.closest('[data-end-maintenance]'); if (end) { maintenanceUi.end(end.dataset.endMaintenance); return; }
+  const ticket = event.target.closest('[data-ticket-new]'); if (ticket) { ticketsUi.openNew({ deviceId: ticket.dataset.ticketNew, hostName: ticket.dataset.host }); return; }
   const head = event.target.closest('[data-device]'); if (head) toggleDevice(head.dataset.device);
 }));
 document.querySelectorAll('.device-grid').forEach((grid) => grid.addEventListener('keydown', (event) => {
@@ -387,6 +485,7 @@ setInterval(() => {
   if (currentView === 'audit') refreshAudit();
   if (currentView === 'performance') refreshPerformance();
   incidentsUi.refresh();
+  ticketsUi.load();
   // Detects the automatic lock even when no polled command is running.
   call('get_clients').catch(() => {});
 }, 15000);

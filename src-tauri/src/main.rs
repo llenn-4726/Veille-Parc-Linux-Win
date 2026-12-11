@@ -4,6 +4,8 @@ mod account;
 mod channels;
 mod history;
 mod inventory;
+mod maintenance;
+mod tickets;
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use serde::{Deserialize, Serialize};
@@ -278,9 +280,16 @@ struct AdminState {
     mobile: Arc<Mutex<MobileAccess>>,
     profiles: Arc<Mutex<inventory::Profiles>>,
     history: Arc<Mutex<history::History>>,
+    maintenance: Arc<Mutex<maintenance::Windows>>,
+    tickets: Arc<Mutex<tickets::Tickets>>,
 }
 
 impl AdminState {
+    /// True while the device is in planned maintenance: its outage and performance alerts are suspended.
+    fn in_maintenance(&self, device_id: &str, now: u64) -> bool {
+        self.maintenance.lock().is_ok_and(|windows| windows.get(device_id).is_some_and(|window| window.active(now)))
+    }
+
     /// Runs a change on the incident history and saves it if the change reports `true`.
     fn with_history(&self, change: impl FnOnce(&mut history::History) -> bool) {
         if let Ok(mut history) = self.history.lock() {
@@ -340,6 +349,8 @@ struct MobileOverview {
     incidents: Vec<ActiveIncident>,
     /// Location, owner and inventory details by device ID ("local" is the admin computer).
     profiles: inventory::Profiles,
+    /// Devices in planned maintenance, by device ID.
+    maintenance: maintenance::Windows,
 }
 
 impl AdminState {
@@ -669,6 +680,7 @@ fn update_performance_incident(state: &AdminState, key: String, device_id: &str,
 }
 
 fn evaluate_performance(state: &AdminState, device_id: &str, host_name: &str, timestamp: u64) {
+    if state.in_maintenance(device_id, timestamp) { return; }
     let (settings, values) = {
         let Ok(data) = state.data.lock() else { return; };
         let settings = data.settings.clone();
@@ -726,12 +738,24 @@ fn maintenance(state: &AdminState, now: u64) {
         }
     }
     for (id, host, ip, last_seen) in disconnected {
+        if state.in_maintenance(&id, now) {
+            // Planned maintenance: logged, but no alert, no notification and no incident.
+            if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "client_disconnected", &id, &host, &ip, "detail.offlineMaintenance", now); }
+            continue;
+        }
         // The outage starts at the last report, not when the timeout is noticed.
         state.with_history(|history| history.open(&format!("offline:{id}"), "offline", &id, &host, "offline", 0.0, 0.0, "", last_seen));
         if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "client_disconnected", &id, &host, &ip, "detail.offlineTimeout", now); }
         let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host} is offline: no report received for more than 15 seconds."), format!("⚠️ Veille-Parc · {host} est hors ligne : aucun rapport reçu depuis plus de 15 secondes."));
         notify(state, "offline", &format!("offline:{id}"), message, false);
     }
+
+    let expired = state.maintenance.lock().map(|mut windows| {
+        let expired = maintenance::take_expired(&mut windows, now);
+        if !expired.is_empty() { let _ = maintenance::save(&state.config_dir, &windows, |path, bytes| write_private(path, bytes)); }
+        expired
+    }).unwrap_or_default();
+    for (id, window) in expired { maintenance_ended(state, &id, &window.host_name, "detail.maintenanceExpired", now); }
 
     let mut completed = Vec::new();
     if let Ok(mut data) = state.data.lock() {
@@ -820,6 +844,192 @@ fn get_incident_history(state: tauri::State<'_, AdminState>, days: Option<u64>) 
     Ok(state.history.lock().map(|history| history.recent(now_secs(), days * 86_400)).unwrap_or_default())
 }
 
+// ---------- Planned maintenance ----------
+
+/// Starts maintenance on a device: open incidents of the device are closed ("maintenance")
+/// and no new outage or performance alert is raised until the window ends.
+fn start_maintenance_for(state: &AdminState, device_id: &str, host_name: &str, minutes: u64, reason: &str, now: u64) -> Result<maintenance::Window, String> {
+    if device_id.trim().is_empty() || device_id.len() > 128 { return Err("error.clientGone".into()); }
+    let window = maintenance::new_window(host_name, minutes, reason, &admin_name(state), now)?;
+    {
+        let mut windows = state.maintenance.lock().map_err(|_| "error.settingsSave".to_string())?;
+        windows.insert(device_id.to_owned(), window.clone());
+        maintenance::save(&state.config_dir, &windows, |path, bytes| write_private(path, bytes))?;
+    }
+    state.with_history(|history| history.close_device(device_id, now, "maintenance"));
+    if let Ok(mut data) = state.data.lock() {
+        data.incidents.retain(|_, incident| incident.device_id != device_id);
+        let detail = if minutes == 0 { "detail.maintenanceOpenEnded".to_string() } else { format!("detail.maintenanceMinutes|{minutes}") };
+        push_audit(&state.config_dir, &mut data, "maintenance_started", device_id, &window.host_name, "", &detail, now);
+    }
+    Ok(window)
+}
+
+/// After maintenance, a device that is still offline is an outage again, starting now.
+fn maintenance_ended(state: &AdminState, device_id: &str, host_name: &str, detail: &str, now: u64) {
+    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "maintenance_ended", device_id, host_name, "", detail, now); }
+    let offline = state.clients.lock().ok().and_then(|clients| clients.get(device_id).map(|client| (!client.online, client.metrics.host_name.clone())));
+    if let Some((true, host)) = offline {
+        state.with_history(|history| history.open(&format!("offline:{device_id}"), "offline", device_id, &host, "offline", 0.0, 0.0, "", now));
+        let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host} is still offline after its maintenance."), format!("⚠️ Veille-Parc · {host} est toujours hors ligne après sa maintenance."));
+        notify(state, "offline", &format!("offline:{device_id}"), message, false);
+    }
+}
+
+fn end_maintenance_for(state: &AdminState, device_id: &str, now: u64) -> Result<(), String> {
+    let window = {
+        let mut windows = state.maintenance.lock().map_err(|_| "error.settingsSave".to_string())?;
+        let window = windows.remove(device_id).ok_or_else(|| "error.maintenanceNone".to_string())?;
+        maintenance::save(&state.config_dir, &windows, |path, bytes| write_private(path, bytes))?;
+        window
+    };
+    maintenance_ended(state, device_id, &window.host_name, "detail.maintenanceEndedByAdmin", now);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_maintenance(state: tauri::State<'_, AdminState>) -> Result<maintenance::Windows, String> {
+    require_auth(&state)?;
+    let now = now_secs();
+    Ok(state.maintenance.lock().map(|windows| windows.iter().filter(|(_, window)| window.active(now)).map(|(id, window)| (id.clone(), window.clone())).collect()).unwrap_or_default())
+}
+
+/// `minutes` = 0: until the administrator ends it.
+#[tauri::command]
+fn start_maintenance(state: tauri::State<'_, AdminState>, device_id: String, host_name: String, minutes: u64, reason: String) -> Result<maintenance::Window, String> {
+    require_auth(&state)?;
+    start_maintenance_for(&state, &device_id, &host_name, minutes, &reason, now_secs())
+}
+
+#[tauri::command]
+fn end_maintenance(state: tauri::State<'_, AdminState>, device_id: String) -> Result<(), String> {
+    require_auth(&state)?;
+    end_maintenance_for(&state, &device_id, now_secs())
+}
+
+// ---------- Intervention tickets ----------
+
+fn save_tickets(state: &AdminState, tickets: &tickets::Tickets) -> Result<(), String> {
+    tickets.save(&state.config_dir, |path, bytes| write_private(path, bytes))
+}
+
+fn ticket_audit(state: &AdminState, event_type: &str, ticket: &tickets::Ticket) {
+    if let Ok(mut data) = state.data.lock() {
+        push_audit(&state.config_dir, &mut data, event_type, &ticket.device_id, &ticket.host_name, "", &format!("detail.ticket|{}", ticket.id), now_secs());
+    }
+}
+
+/// Opens a ticket. With an alert key, the ticket is linked to that incident of the history.
+fn create_ticket_for(state: &AdminState, device_id: &str, host_name: &str, problem: &str, action: &str, incident_key: &str, now: u64) -> Result<tickets::Ticket, String> {
+    let incident_id = if incident_key.is_empty() { String::new() } else { state.history.lock().ok().and_then(|history| history.latest_id(incident_key)).unwrap_or_default() };
+    let ticket = {
+        let mut list = state.tickets.lock().map_err(|_| "error.settingsSave".to_string())?;
+        let ticket = list.create(device_id, host_name, problem, action, incident_key, &incident_id, &admin_name(state), now)?;
+        save_tickets(state, &list)?;
+        ticket
+    };
+    ticket_audit(state, "ticket_opened", &ticket);
+    Ok(ticket)
+}
+
+/// Newest first.
+#[tauri::command]
+fn get_tickets(state: tauri::State<'_, AdminState>) -> Result<Vec<tickets::Ticket>, String> {
+    require_auth(&state)?;
+    Ok(state.tickets.lock().map(|list| list.list.iter().rev().cloned().collect()).unwrap_or_default())
+}
+
+#[tauri::command]
+fn create_ticket(state: tauri::State<'_, AdminState>, device_id: String, host_name: String, problem: String, action: String, incident_key: Option<String>) -> Result<tickets::Ticket, String> {
+    require_auth(&state)?;
+    create_ticket_for(&state, &device_id, &host_name, &problem, &action, incident_key.as_deref().unwrap_or(""), now_secs())
+}
+
+#[tauri::command]
+fn update_ticket(state: tauri::State<'_, AdminState>, id: u64, problem: String, action: String) -> Result<tickets::Ticket, String> {
+    require_auth(&state)?;
+    let mut list = state.tickets.lock().map_err(|_| "error.settingsSave".to_string())?;
+    let ticket = list.update(id, &problem, &action, now_secs())?;
+    save_tickets(&state, &list)?;
+    Ok(ticket)
+}
+
+#[tauri::command]
+fn close_ticket(state: tauri::State<'_, AdminState>, id: u64, action: String) -> Result<tickets::Ticket, String> {
+    require_auth(&state)?;
+    let ticket = {
+        let mut list = state.tickets.lock().map_err(|_| "error.settingsSave".to_string())?;
+        let ticket = list.close(id, &action, &admin_name(&state), now_secs())?;
+        save_tickets(&state, &list)?;
+        ticket
+    };
+    ticket_audit(&state, "ticket_closed", &ticket);
+    Ok(ticket)
+}
+
+#[tauri::command]
+fn reopen_ticket(state: tauri::State<'_, AdminState>, id: u64) -> Result<tickets::Ticket, String> {
+    require_auth(&state)?;
+    let ticket = {
+        let mut list = state.tickets.lock().map_err(|_| "error.settingsSave".to_string())?;
+        let ticket = list.reopen(id, now_secs())?;
+        save_tickets(&state, &list)?;
+        ticket
+    };
+    ticket_audit(&state, "ticket_reopened", &ticket);
+    Ok(ticket)
+}
+
+// ---------- CSV export ----------
+
+const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Export names come from the interface: letters, digits, dot, dash and underscore, ending in ".csv".
+fn valid_export_name(name: &str) -> bool {
+    let stem = name.strip_suffix(".csv").unwrap_or("");
+    !stem.is_empty() && stem.len() <= 80 && !stem.starts_with('.') && stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Writes the file in `dir` without replacing an existing one: "name (2).csv", "name (3).csv"…
+fn write_export(dir: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
+    if !valid_export_name(name) { return Err("error.exportName".into()); }
+    if content.len() > MAX_EXPORT_BYTES { return Err("error.exportTooLarge".into()); }
+    fs::create_dir_all(dir).map_err(|_| "error.exportWrite".to_string())?;
+    let stem = name.trim_end_matches(".csv");
+    for attempt in 1..1000 {
+        let path = if attempt == 1 { dir.join(name) } else { dir.join(format!("{stem} ({attempt}).csv")) };
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            // UTF-8 byte order mark: spreadsheet programs then read accents correctly.
+            Ok(mut file) => {
+                file.write_all(b"\xEF\xBB\xBF").and_then(|_| file.write_all(content.as_bytes())).map_err(|_| "error.exportWrite".to_string())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("error.exportWrite".into()),
+        }
+    }
+    Err("error.exportWrite".into())
+}
+
+/// Saves a CSV built by the interface in the Downloads folder and returns its full path.
+#[tauri::command]
+fn save_export(app: tauri::AppHandle, state: tauri::State<'_, AdminState>, file_name: String, content: String) -> Result<String, String> {
+    require_auth(&state)?;
+    let dir = app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| "error.exportWrite".to_string())?;
+    let path = write_export(&dir, &file_name, &content)?;
+    let shown = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "export_saved", "", "", "", &format!("detail.export|{shown}"), now_secs()); }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// 15-minute aggregates of the last `days` days (1–30), oldest first, for the CSV export.
+#[tauri::command]
+fn get_metric_aggregates(state: tauri::State<'_, AdminState>, days: Option<u64>) -> Result<Vec<PerformanceAggregate>, String> {
+    require_auth(&state)?;
+    let since = now_secs().saturating_sub(days.unwrap_or(7).clamp(1, 30) * 86_400);
+    Ok(state.data.lock().map(|data| data.aggregates.iter().filter(|item| item.bucket_start >= since).cloned().collect()).unwrap_or_default())
+}
+
 #[tauri::command]
 fn get_mobile_access(state: tauri::State<'_, AdminState>) -> Result<MobileAccessInfo, String> {
     require_auth(&state)?;
@@ -893,6 +1103,9 @@ fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Resu
     save_clients_if_dirty(&state);
     let now = now_secs();
     state.with_history(|history| history.close_device(&device_id, now, "forgotten"));
+    if let Ok(mut windows) = state.maintenance.lock() {
+        if windows.remove(&device_id).is_some() { let _ = maintenance::save(&state.config_dir, &windows, |path, bytes| write_private(path, bytes)); }
+    }
     if let Ok(mut data) = state.data.lock() {
         data.incidents.retain(|_, incident| incident.device_id != device_id);
         data.buckets.remove(&device_id);
@@ -1221,6 +1434,7 @@ fn mobile_overview(state: &AdminState, request: &tiny_http::Request, source_ip: 
         clients: client_snapshots(state),
         incidents: state.data.lock().map(|data| data.incidents.values().cloned().collect()).unwrap_or_default(),
         profiles: state.profiles.lock().map(|profiles| profiles.clone()).unwrap_or_default(),
+        maintenance: state.maintenance.lock().map(|windows| windows.iter().filter(|(_, window)| window.active(now)).map(|(id, window)| (id.clone(), window.clone())).collect()).unwrap_or_default(),
     };
     match serde_json::to_string(&overview) { Ok(body) => (200, body), Err(_) => (500, r#"{"error":"unavailable"}"#.into()) }
 }
@@ -1276,10 +1490,12 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
                         clients.insert(report_device_id.clone(), ClientRecord { metrics: report.metrics.clone(), last_seen: now, online: true, source_ip: source_ip.clone() });
                         if should_log_connection { state.clients_dirty.store(true, Ordering::SeqCst); }
                     }
+                    // A disconnect missed during planned maintenance is not an outage.
+                    let suspended = state.in_maintenance(&report_device_id, now);
                     if was_reconnected {
                         let key = format!("offline:{report_device_id}");
                         state.with_history(|history| {
-                            if let Some((_, last_seen)) = &missed_disconnect { history.open(&key, "offline", &report_device_id, &host_name, "offline", 0.0, 0.0, "", *last_seen); }
+                            if let Some((_, last_seen)) = missed_disconnect.as_ref().filter(|_| !suspended) { history.open(&key, "offline", &report_device_id, &host_name, "offline", 0.0, 0.0, "", *last_seen); }
                             history.close(&key, now, "reconnected")
                         });
                     }
@@ -1298,7 +1514,7 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
                         };
                         append_sample(&state.config_dir, &mut data, sample);
                     }
-                    if missed_disconnect.is_some() {
+                    if missed_disconnect.is_some() && !suspended {
                         let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host_name} was offline and has reconnected."), format!("⚠️ Veille-Parc · {host_name} a été hors ligne puis s'est reconnecté."));
                         notify(state, "offline", &format!("offline:{report_device_id}"), message, false);
                     }
@@ -1379,7 +1595,9 @@ fn main() {
             let mobile = Arc::new(Mutex::new(load_mobile_access(&config_dir)));
             let profiles = Arc::new(Mutex::new(inventory::load(&config_dir)));
             let history = Arc::new(Mutex::new(history::History::load(&config_dir, now)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history });
+            let maintenance = Arc::new(Mutex::new(maintenance::load(&config_dir)));
+            let tickets = Arc::new(Mutex::new(tickets::Tickets::load(&config_dir)));
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history, maintenance, tickets });
             start_receiver(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
@@ -1390,7 +1608,10 @@ fn main() {
             get_notification_settings, save_notification_settings, send_test_notification, test_channel, telegram_detect_chats,
             get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock,
             get_mobile_access, set_mobile_access, regenerate_mobile_token,
-            get_device_profiles, save_device_profile, get_incident_history
+            get_device_profiles, save_device_profile, get_incident_history,
+            get_maintenance, start_maintenance, end_maintenance,
+            get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
+            save_export, get_metric_aggregates
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -1442,7 +1663,70 @@ mod tests {
             mobile: Arc::new(Mutex::new(MobileAccess::default())),
             profiles: Arc::new(Mutex::new(HashMap::new())),
             history: Arc::new(Mutex::new(history::History::default())),
+            maintenance: Arc::new(Mutex::new(HashMap::new())),
+            tickets: Arc::new(Mutex::new(tickets::Tickets::default())),
         })
+    }
+
+    #[test]
+    fn maintenance_suspends_outages_until_it_ends() {
+        let state = test_state();
+        let address = start_test_server(&state);
+        assert_eq!(post(address, &state.token, &report_body("pc-m", "PCM")), 200);
+        let last_seen = state.clients.lock().unwrap()["pc-m"].last_seen;
+        start_maintenance_for(&state, "pc-m", "PCM", 60, "Windows update", last_seen).unwrap();
+        assert!(state.in_maintenance("pc-m", last_seen + 30));
+        // Offline during maintenance: no incident.
+        maintenance(&state, last_seen + 30);
+        assert!(!state.clients.lock().unwrap()["pc-m"].online);
+        assert!(state.history.lock().unwrap().records.is_empty());
+        // The window ends while the PC is still offline: the outage starts at the end of the window.
+        maintenance(&state, last_seen + 3600);
+        assert!(!state.in_maintenance("pc-m", last_seen + 3600));
+        let history = state.history.lock().unwrap();
+        let record = history.records.iter().find(|record| record.device_id == "pc-m").unwrap();
+        assert_eq!((record.kind.as_str(), record.started_at, record.ended_at), ("offline", last_seen + 3600, None));
+        drop(history);
+        let audit = state.data.lock().unwrap().audit.iter().map(|event| event.event_type.clone()).collect::<Vec<_>>();
+        assert!(audit.contains(&"maintenance_started".to_string()) && audit.contains(&"maintenance_ended".to_string()));
+        assert!(state.config_dir.join(maintenance::MAINTENANCE_FILE).exists());
+    }
+
+    #[test]
+    fn starting_maintenance_closes_open_incidents() {
+        let state = test_state();
+        update_performance_incident(&state, "performance:pc:cpu".into(), "pc", "PC", "cpu", 95.0, 85.0, "%", 3, 1000);
+        start_maintenance_for(&state, "pc", "PC", 0, "", 1100).unwrap();
+        assert!(state.data.lock().unwrap().incidents.is_empty());
+        let history = state.history.lock().unwrap();
+        assert_eq!((history.records[0].ended_at, history.records[0].resolution.as_str()), (Some(1100), "maintenance"));
+        drop(history);
+        assert_eq!(end_maintenance_for(&state, "pc", 1200), Ok(()));
+        assert_eq!(end_maintenance_for(&state, "pc", 1200), Err("error.maintenanceNone".into()));
+    }
+
+    #[test]
+    fn a_ticket_opened_from_an_alert_is_linked_to_its_incident() {
+        let state = test_state();
+        update_performance_incident(&state, "performance:pc:ram".into(), "pc", "PC", "ram", 95.0, 90.0, "%", 3, 1000);
+        let record_id = state.history.lock().unwrap().records[0].id.clone();
+        let ticket = create_ticket_for(&state, "pc", "PC", "RAM full", "", "performance:pc:ram", 1100).unwrap();
+        assert_eq!((ticket.id, ticket.incident_id.as_str(), ticket.status.as_str()), (1, record_id.as_str(), "open"));
+        let manual = create_ticket_for(&state, "pc", "PC", "Keyboard missing", "", "", 1200).unwrap();
+        assert_eq!((manual.id, manual.incident_id.as_str()), (2, ""));
+        assert!(state.config_dir.join(tickets::TICKETS_FILE).exists());
+        assert!(state.data.lock().unwrap().audit.iter().any(|event| event.event_type == "ticket_opened" && event.details == "detail.ticket|1"));
+    }
+
+    #[test]
+    fn exports_never_leave_the_folder_or_replace_a_file() {
+        let dir = std::env::temp_dir().join(format!("veille-parc-export-{}", uuid::Uuid::new_v4().simple()));
+        for bad in ["../x.csv", "a/b.csv", ".csv", ".hidden.csv", "x.txt", "x", "é.csv"] { assert_eq!(write_export(&dir, bad, "a").unwrap_err(), "error.exportName", "{bad}"); }
+        let first = write_export(&dir, "veille-parc-devices.csv", "a;b\n").unwrap();
+        let second = write_export(&dir, "veille-parc-devices.csv", "c;d\n").unwrap();
+        assert_eq!(second.file_name().unwrap().to_string_lossy(), "veille-parc-devices (2).csv");
+        assert_eq!(fs::read(&first).unwrap(), b"\xEF\xBB\xBFa;b\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
