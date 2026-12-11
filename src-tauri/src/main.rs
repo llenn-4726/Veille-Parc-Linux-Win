@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod channels;
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -158,8 +158,13 @@ struct ServerAggregate {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct NotificationSettings {
+    channels: Vec<channels::NotificationChannel>,
+    // Webhook URLs of earlier versions: read once, converted into channels, never written again.
+    #[serde(skip_serializing)]
     security_webhook: String,
+    #[serde(skip_serializing)]
     offline_webhook: String,
+    #[serde(skip_serializing)]
     performance_webhook: String,
     cooldown_seconds: u64,
     sustain_minutes: u64,
@@ -174,7 +179,7 @@ struct NotificationSettings {
 impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
-            security_webhook: String::new(), offline_webhook: String::new(), performance_webhook: String::new(),
+            channels: Vec::new(), security_webhook: String::new(), offline_webhook: String::new(), performance_webhook: String::new(),
             cooldown_seconds: 300, sustain_minutes: 3, error_rate_sustain_minutes: 5, api_latency_threshold_ms: 800, error_rate_threshold_percent: 2.0,
             cpu_threshold: 85, ram_threshold: 90, disk_threshold: 95,
         }
@@ -480,7 +485,13 @@ fn load_runtime(config_dir: &Path, now: u64) -> RuntimeData {
     aggregates.make_contiguous().sort_by_key(|item| item.bucket_start);
     requests.make_contiguous().sort_by_key(|item| item.timestamp);
     server_aggregates.make_contiguous().sort_by_key(|item| item.bucket_start);
-    let settings = fs::read_to_string(config_dir.join("notifications.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let mut settings: NotificationSettings = fs::read_to_string(config_dir.join("notifications.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let legacy = channels::migrate_legacy(&settings.security_webhook, &settings.offline_webhook, &settings.performance_webhook, || uuid::Uuid::new_v4().simple().to_string());
+    if !legacy.is_empty() {
+        settings.channels.extend(legacy);
+        settings.security_webhook.clear(); settings.offline_webhook.clear(); settings.performance_webhook.clear();
+        if let Err(error) = write_notification_settings(config_dir, &settings) { eprintln!("Migration des webhooks impossible : {error}"); }
+    }
     let notification_times = fs::read_to_string(config_dir.join("notification-times.json")).ok().and_then(|text| serde_json::from_str::<HashMap<String,u64>>(&text).ok()).unwrap_or_default()
         .into_iter().filter(|(_, timestamp)| timestamp.saturating_add(86_400) >= now).collect();
     let mut data = RuntimeData {
@@ -508,28 +519,12 @@ fn write_notification_settings(config_dir: &Path, settings: &NotificationSetting
     write_private(&config_dir.join("notifications.json"), &bytes).map_err(|_| "error.settingsSave".to_string())
 }
 
-fn validate_webhook(value: &str) -> Result<(), String> {
-    if value.trim().is_empty() { return Ok(()); }
-    let url = reqwest::Url::parse(value).map_err(|_| "error.webhookInvalid".to_string())?;
-    if url.scheme() != "https" || url.host_str().is_none() { return Err("error.webhookHttps".into()); }
-    if value.len() > 2_000 { return Err("error.webhookTooLong".into()); }
-    Ok(())
-}
-
-fn post_webhook(url: &str, message: &str) -> Result<(), String> {
-    if url.trim().is_empty() { return Ok(()); }
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(8)).build().map_err(|_| "error.webhookSend".to_string())?;
-    let body = if url.contains("discord.com/api/webhooks") || url.contains("discordapp.com/api/webhooks") { json!({"content": message}) } else { json!({"text": message}) };
-    let response = client.post(url).json(&body).send().map_err(|_| "error.webhookSend".to_string())?;
-    if response.status().is_success() { Ok(()) } else { Err(format!("error.webhookStatus|{}", response.status().as_u16())) }
-}
-
 fn notify(state: &AdminState, kind: &str, key: &str, message: String, force: bool) {
     let now = now_secs();
-    let target = {
+    let targets = {
         let Ok(mut data) = state.data.lock() else { return; };
-        let url = match kind { "performance" => data.settings.performance_webhook.clone(), "security" => data.settings.security_webhook.clone(), _ => data.settings.offline_webhook.clone() };
-        if url.is_empty() { return; }
+        let targets: Vec<channels::NotificationChannel> = data.settings.channels.iter().filter(|channel| channel.wants(kind)).cloned().collect();
+        if targets.is_empty() { return; }
         let last = data.notification_times.get(key).copied().unwrap_or(0);
         if !force && last > 0 && now.saturating_sub(last) < data.settings.cooldown_seconds { return; }
         if !force {
@@ -537,16 +532,19 @@ fn notify(state: &AdminState, kind: &str, key: &str, message: String, force: boo
             data.notification_times.retain(|_, timestamp| timestamp.saturating_add(86_400) >= now);
             if let Ok(bytes) = serde_json::to_vec(&data.notification_times) { let _ = fs::write(state.config_dir.join("notification-times.json"), bytes); }
         }
-        url
+        targets
     };
+    let kind = kind.to_owned();
     let config_dir = state.config_dir.clone();
     let data_arc = state.data.clone();
     thread::spawn(move || {
-        let result = post_webhook(&target, &message);
-        let mut data = match data_arc.lock() { Ok(data) => data, Err(_) => return };
-        let (event_type, detail) = if result.is_ok() { ("notification_sent", "detail.notificationSent") } else { ("notification_failed", "detail.notificationFailed") };
-        push_audit(&config_dir, &mut data, event_type, "", "", "", detail, now_secs());
-        if let Err(error) = result { eprintln!("{error}"); }
+        for channel in targets {
+            let result = channels::send(&channel, &kind, &message);
+            let Ok(mut data) = data_arc.lock() else { return; };
+            let (event_type, detail) = if result.is_ok() { ("notification_sent", "detail.notificationSent") } else { ("notification_failed", "detail.notificationFailed") };
+            push_audit(&config_dir, &mut data, event_type, "", &channel.label(), "", detail, now_secs());
+            if let Err(error) = result { eprintln!("Notification {} : {error}", channel.provider); }
+        }
     });
 }
 
@@ -950,7 +948,12 @@ fn get_notification_settings(state: tauri::State<'_, AdminState>) -> Result<Noti
 #[tauri::command]
 fn save_notification_settings(state: tauri::State<'_, AdminState>, settings: NotificationSettings) -> Result<(), String> {
     require_auth(&state)?;
-    validate_webhook(&settings.security_webhook)?; validate_webhook(&settings.offline_webhook)?; validate_webhook(&settings.performance_webhook)?;
+    if settings.channels.len() > channels::MAX_CHANNELS { return Err("error.tooManyChannels".into()); }
+    let mut settings = settings;
+    for channel in settings.channels.iter_mut() {
+        channels::validate(channel)?;
+        if channel.id.is_empty() { channel.id = uuid::Uuid::new_v4().simple().to_string(); }
+    }
     if !(60..=3600).contains(&settings.cooldown_seconds) { return Err("error.cooldownRange".into()); }
     if !(1..=15).contains(&settings.sustain_minutes) { return Err("error.sustainRange".into()); }
     if !(1..=15).contains(&settings.error_rate_sustain_minutes) { return Err("error.errorSustainRange".into()); }
@@ -962,22 +965,37 @@ fn save_notification_settings(state: tauri::State<'_, AdminState>, settings: Not
     Ok(())
 }
 
+fn test_message(lang: &str, channel: &channels::NotificationChannel) -> String {
+    tr(lang, format!("✅ Veille-Parc notification test · the \"{}\" channel is working.", channel.label()),
+        format!("✅ Test de notification Veille-Parc · le canal « {} » est opérationnel.", channel.label()))
+}
+
+/// Sends a test message to every enabled channel.
 #[tauri::command]
 async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<usize, String> {
     require_auth(&state)?;
-    let settings = state.data.lock().map_err(|_| "error.settingsUnavailable".to_string())?.settings.clone();
+    let targets: Vec<channels::NotificationChannel> = state.data.lock().map_err(|_| "error.settingsUnavailable".to_string())?.settings.channels.iter().filter(|channel| channel.enabled).cloned().collect();
+    if targets.is_empty() { return Err("error.noWebhook".into()); }
     let lang = state.lang();
-    tauri::async_runtime::spawn_blocking(move || send_test_webhooks(&settings, &lang)).await.map_err(|_| "error.webhookSend".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        for channel in &targets { channels::send(channel, "test", &test_message(&lang, channel))?; }
+        Ok(targets.len())
+    }).await.map_err(|_| "error.webhookSend".to_string())?
 }
 
-fn send_test_webhooks(settings: &NotificationSettings, lang: &str) -> Result<usize, String> {
-    let message = |en: &str, fr: &str| tr(lang, format!("✅ Veille-Parc notification test · {en} channel is working."), format!("✅ Test de notification Veille-Parc · canal {fr} opérationnel."));
-    let mut sent = 0;
-    if !settings.security_webhook.trim().is_empty() { post_webhook(&settings.security_webhook, &message("security", "sécurité"))?; sent += 1; }
-    if !settings.offline_webhook.trim().is_empty() { post_webhook(&settings.offline_webhook, &message("offline", "déconnexions"))?; sent += 1; }
-    if !settings.performance_webhook.trim().is_empty() { post_webhook(&settings.performance_webhook, &message("performance", "performances"))?; sent += 1; }
-    if sent == 0 { return Err("error.noWebhook".into()); }
-    Ok(sent)
+/// Tests one channel from the setup dialog, before it is saved.
+#[tauri::command]
+async fn test_channel(state: tauri::State<'_, AdminState>, channel: channels::NotificationChannel) -> Result<(), String> {
+    require_auth(&state)?;
+    let lang = state.lang();
+    tauri::async_runtime::spawn_blocking(move || channels::send(&channel, "test", &test_message(&lang, &channel))).await.map_err(|_| "error.webhookSend".to_string())?
+}
+
+/// Telegram pairing helper: chats that recently wrote to the bot.
+#[tauri::command]
+async fn telegram_detect_chats(state: tauri::State<'_, AdminState>, token: String) -> Result<Vec<channels::TelegramChat>, String> {
+    require_auth(&state)?;
+    tauri::async_runtime::spawn_blocking(move || channels::telegram_recent_chats(&token)).await.map_err(|_| "error.webhookSend".to_string())?
 }
 
 fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
@@ -1140,7 +1158,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_local_metrics, get_clients, get_device_history, forget_client, get_pairing_token, get_audit_events,
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
-            get_notification_settings, save_notification_settings, send_test_notification,
+            get_notification_settings, save_notification_settings, send_test_notification, test_channel, telegram_detect_chats,
             get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock
         ])
         .run(tauri::generate_context!())
@@ -1150,6 +1168,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn quantile_uses_nearest_rank() {
@@ -1300,10 +1319,15 @@ mod tests {
     }
 
     #[test]
-    fn webhook_validation() {
-        assert!(validate_webhook("").is_ok());
-        assert!(validate_webhook("https://discord.com/api/webhooks/1/abc").is_ok());
-        assert!(validate_webhook("http://example.com/hook").is_err());
-        assert!(validate_webhook("pas une url").is_err());
+    fn legacy_settings_file_is_migrated() {
+        let state = test_state();
+        fs::write(state.config_dir.join("notifications.json"), r#"{"securityWebhook":"https://discord.com/api/webhooks/1/a","offlineWebhook":"","performanceWebhook":"https://example.com/hook","cpuThreshold":80}"#).unwrap();
+        let data = load_runtime(&state.config_dir, now_secs());
+        assert_eq!(data.settings.channels.len(), 2);
+        assert_eq!(data.settings.cpu_threshold, 80);
+        let saved = fs::read_to_string(state.config_dir.join("notifications.json")).unwrap();
+        assert!(saved.contains("\"channels\"") && !saved.contains("securityWebhook"), "{saved}");
+        // A second load must not duplicate the channels.
+        assert_eq!(load_runtime(&state.config_dir, now_secs()).settings.channels.len(), 2);
     }
 }

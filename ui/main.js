@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { setupChannels } from './channels.js';
 import { t, setLanguage, getLanguage, languages, locale, translateMessage, translateDetail, applyTranslations } from './i18n.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -59,7 +60,7 @@ async function changeLanguage(code) {
 function refreshDynamicText() {
   $('#pageTitle').textContent = t(titles[currentView] || titles.overview);
   if (!auth.authenticated) renderAuth();
-  else { renderAccount(); render(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); }
+  else { renderAccount(); render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); }
 }
 
 // ---------- Admin account ----------
@@ -262,10 +263,17 @@ async function refreshPerformance() {
 
 // ---------- Notifications ----------
 
+let notificationSettings = null;
+const channelsUi = setupChannels({
+  call,
+  getSettings: () => notificationSettings,
+  saveSettings: async (settings) => { await call('save_notification_settings', { settings }); notificationSettings = await call('get_notification_settings'); },
+});
 async function loadNotificationSettings() {
   try {
     const settings = await call('get_notification_settings');
-    $('#securityWebhook').value = settings.securityWebhook; $('#offlineWebhook').value = settings.offlineWebhook; $('#performanceWebhook').value = settings.performanceWebhook;
+    notificationSettings = settings;
+    channelsUi.renderList();
     $('#cooldownSeconds').value = settings.cooldownSeconds; $('#sustainMinutes').value = settings.sustainMinutes; $('#errorSustainMinutes').value = settings.errorRateSustainMinutes;
     $('#apiLatencyThreshold').value = settings.apiLatencyThresholdMs; $('#errorRateThreshold').value = settings.errorRateThresholdPercent;
     $('#cpuThreshold').value = settings.cpuThreshold; $('#ramThreshold').value = settings.ramThreshold; $('#diskThreshold').value = settings.diskThreshold;
@@ -273,8 +281,8 @@ async function loadNotificationSettings() {
 }
 async function saveNotificationSettings(event) {
   event.preventDefault();
-  const settings = { securityWebhook: $('#securityWebhook').value.trim(), offlineWebhook: $('#offlineWebhook').value.trim(), performanceWebhook: $('#performanceWebhook').value.trim(), cooldownSeconds: Number($('#cooldownSeconds').value), sustainMinutes: Number($('#sustainMinutes').value), errorRateSustainMinutes: Number($('#errorSustainMinutes').value), apiLatencyThresholdMs: Number($('#apiLatencyThreshold').value), errorRateThresholdPercent: Number($('#errorRateThreshold').value), cpuThreshold: Number($('#cpuThreshold').value), ramThreshold: Number($('#ramThreshold').value), diskThreshold: Number($('#diskThreshold').value) };
-  try { await call('save_notification_settings', { settings }); setStatus('#settingsStatus', t('notif.saved')); }
+  const settings = { channels: notificationSettings?.channels || [], cooldownSeconds: Number($('#cooldownSeconds').value), sustainMinutes: Number($('#sustainMinutes').value), errorRateSustainMinutes: Number($('#errorSustainMinutes').value), apiLatencyThresholdMs: Number($('#apiLatencyThreshold').value), errorRateThresholdPercent: Number($('#errorRateThreshold').value), cpuThreshold: Number($('#cpuThreshold').value), ramThreshold: Number($('#ramThreshold').value), diskThreshold: Number($('#diskThreshold').value) };
+  try { await call('save_notification_settings', { settings }); notificationSettings = await call('get_notification_settings'); setStatus('#settingsStatus', t('notif.saved')); }
   catch (error) { setStatus('#settingsStatus', errorText(error), true); }
 }
 async function testNotifications() {
