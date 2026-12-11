@@ -85,6 +85,21 @@
             <div class="pairing-step"><span>3</span><div><h3 data-i18n="pairing.step3"></h3><p data-i18n="pairing.step3Hint"></p></div></div>
           </div>
           <div class="security-note"><strong data-i18n="pairing.lanOnly"></strong><p data-i18n="pairing.lanOnlyHint"></p></div>
+          <div class="settings-card mobile-card">
+            <div class="mobile-head">
+              <span class="stat-icon ok"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg></span>
+              <div><h3 data-i18n="mobile.title"></h3><p class="settings-help" data-i18n="mobile.subtitle"></p></div>
+              <span id="mobileState" class="event-pill"></span>
+            </div>
+            <div id="mobileDetails" hidden>
+              <div class="mobile-fields">
+                <div><div class="metric-label" data-i18n="mobile.address"></div><div id="mobileAddress" class="address-list"></div></div>
+                <div><div class="metric-label" data-i18n="mobile.code"></div><div class="token-row"><code id="mobileToken"></code><button id="copyMobileToken" type="button" data-i18n="pairing.copy"></button></div></div>
+              </div>
+              <p class="settings-help" data-i18n="mobile.codeHint"></p>
+            </div>
+            <div class="settings-actions"><button id="mobileToggle" class="primary-button" type="button"></button><button id="mobileRegenerate" class="secondary-button" type="button" data-i18n="mobile.regenerate" hidden></button><span id="mobileStatus" role="status"></span></div>
+          </div>
         </section>
 
         <section class="view" id="view-audit">

@@ -66,3 +66,12 @@ L'application admin écoute les rapports clients sur le port TCP `38741` et affi
 Le client Linux se trouve dans `client-linux/` (voir [son README](client-linux/README.fr.md)). Il envoie CPU, RAM, volumes, état réseau, IP/masque/MAC et temps de démarrage toutes les cinq secondes. Il ne collecte pas de fichiers ni de processus et ne recherche pas de machines sur le réseau. Après 15 secondes sans rapport, l'ordinateur apparaît déconnecté. Un poste hors ligne peut être retiré depuis ses détails (**Retirer ce poste de la liste**) ; il réapparaît s'il renvoie un rapport.
 
 Chaque client est identifié par son nom d'hôte suivi d'un identifiant aléatoire conservé localement : deux PC portant le même nom (salle clonée) apparaissent séparément.
+
+## Application téléphone (Android)
+
+L'application Android [Veille-Parc-Android](https://github.com/llenn-4726/Veille-Parc-Android) affiche le parc sur un téléphone et peut envoyer les mesures du téléphone lui-même.
+
+- **Vue du parc (lecture seule) :** dans **Associer un client**, clique sur **Activer l'accès téléphone**. Saisis dans l'appli l'adresse affichée (`IP:38741`) et le **code d'accès téléphone**. Ce code est distinct du code d'association : le code d'association permet seulement d'envoyer des rapports, il n'ouvre pas la vue du parc. L'accès téléphone est désactivé par défaut, peut être coupé à tout moment, et **Nouveau code** révoque l'ancien. Les codes refusés sont journalisés et comptés comme les codes d'association.
+- **Ce téléphone comme client :** saisis le code d'association dans l'appli. Le téléphone apparaît alors avec l'étiquette **TÉLÉPHONE**, avec batterie, RAM et stockage. Android n'autorise pas les applis à lire l'utilisation du processeur : les téléphones ne déclenchent donc pas d'alerte CPU.
+
+L'appli interroge `GET /api/mobile/overview` sur le même port, avec `Authorization: Bearer <code d'accès téléphone>`. La réponse est `403` quand l'accès téléphone est désactivé et `401` pour un mauvais code. Sinon, elle renvoie un JSON avec `admin` (mesures de ce PC), `clients` (mêmes champs que la console), `incidents` et `offlineAfterSecs`. Les rapports peuvent contenir les champs optionnels `deviceKind` (`"phone"`), `batteryPercent` et `batteryCharging` ; les ordinateurs ne les envoient pas. Comme les rapports, cet accès passe en HTTP simple : garde-le sur le réseau local de confiance.
