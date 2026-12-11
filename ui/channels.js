@@ -6,21 +6,54 @@ const $ = (selector) => document.querySelector(selector);
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[char]));
 const EVENTS = ['security', 'offline', 'performance'];
 
-/** Icon colour, glyph and required fields of each app. */
+/** Required fields of each app. Logos are bundled in /brands so they show offline. */
 export const PROVIDERS = {
-  discord:  { color: '#5865F2', glyph: 'D', fields: ['url'] },
-  slack:    { color: '#4A154B', glyph: '#', fields: ['url'] },
-  teams:    { color: '#5059C9', glyph: 'T', fields: ['url'] },
-  telegram: { color: '#229ED9', glyph: '✈', fields: ['token', 'chatId'] },
-  whatsapp: { color: '#25D366', glyph: '✆', fields: ['phone', 'apiKey'], notice: 'notice.whatsapp' },
-  ntfy:     { color: '#338574', glyph: '🔔', fields: ['topic', 'server'], notice: 'notice.ntfy' },
-  webhook:  { color: '#64748b', glyph: '{ }', fields: ['url'] },
+  discord:  { fields: ['url'] },
+  slack:    { fields: ['url'] },
+  teams:    { fields: ['url'] },
+  telegram: { fields: ['token', 'chatId'] },
+  whatsapp: { fields: ['phone', 'apiKey'], notice: 'notice.whatsapp' },
+  ntfy:     { fields: ['topic', 'server'], notice: 'notice.ntfy' },
+  webhook:  { fields: ['url'] },
 };
 const FIELD_TYPES = { url: 'url', token: 'password', apiKey: 'password', phone: 'tel' };
 const PLACEHOLDERS = { url: 'https://…', token: '123456789:AA…', chatId: '123456789', phone: '+33612345678', apiKey: '123456', topic: 'veille-parc-…', server: 'https://ntfy.sh' };
 
-const icon = (provider) => `<span class="provider-icon" style="--brand:${PROVIDERS[provider]?.color || '#64748b'}">${escapeHtml(PROVIDERS[provider]?.glyph || '?')}</span>`;
+const icon = (provider) => `<span class="provider-icon"><img src="/brands/${PROVIDERS[provider] ? provider : 'webhook'}.svg" alt="" /></span>`;
 const channelName = (channel) => channel.name?.trim() || t(`provider.${channel.provider}`);
+/**
+ * Builds a readable result panel. Errors from the backend look like
+ * "error.httpStatus|404|Unknown Webhook" (code, then parameters).
+ */
+export function describeError(error, provider) {
+  const raw = String(error);
+  const [code, status, reply] = raw.split('|');
+  let hint = 'hint.generic';
+  if (code === 'error.netConnect') hint = 'hint.netConnect';
+  else if (code === 'error.netTimeout') hint = 'hint.netTimeout';
+  else if (code === 'error.httpStatus') {
+    const number = Number(status);
+    if (provider === 'telegram' && (number === 400 || number === 404)) hint = `hint.telegram.${number}`;
+    else if (number === 401 || number === 403) hint = 'hint.401';
+    else if ([400, 404, 429].includes(number)) hint = `hint.${number}`;
+    else if (number >= 500) hint = 'hint.5xx';
+  } else if (code.startsWith('error.') && code !== 'error.webhookSend') hint = 'hint.validation';
+  return { message: translateMessage(code === 'error.httpStatus' ? `${code}|${status}` : raw), reply: reply || '', hint: t(hint), code: raw.split('|').slice(0, 2).join(' ') };
+}
+
+/** Renders a success or error panel into `target`. */
+export function showResult(target, result) {
+  if (!result) { target.innerHTML = ''; target.className = 'result-slot'; return; }
+  target.className = `result-slot result ${result.ok ? 'result-ok' : 'result-error'}`;
+  target.setAttribute('role', result.ok ? 'status' : 'alert');
+  target.innerHTML = `<strong>${escapeHtml(result.title)}</strong>${result.message ? `<p>${escapeHtml(result.message)}</p>` : ''}${
+    result.reply ? `<p class="result-reply">${escapeHtml(t('result.serviceReply', { reply: result.reply }))}</p>` : ''}${
+    result.hint ? `<p class="result-hint">${escapeHtml(result.hint)}</p>` : ''}${
+    result.code ? `<p class="result-code">${escapeHtml(t('result.technical', { code: result.code }))}</p>` : ''}${
+    result.items ? `<ul>${result.items.map((item) => `<li class="${item.ok ? 'ok' : 'failed'}">${escapeHtml(item.text)}</li>`).join('')}</ul>` : ''}`;
+}
+const failure = (title, error, provider) => ({ ok: false, title, ...describeError(error, provider) });
+
 const randomTopic = () => `veille-parc-${[...crypto.getRandomValues(new Uint8Array(8))].map((byte) => byte.toString(16).padStart(2, '0')).join('')}`;
 
 /**
@@ -45,7 +78,8 @@ export function setupChannels({ call, getSettings, saveSettings }) {
         <button class="secondary-button" type="button" data-action="test">${t('channel.test')}</button>
         <button class="secondary-button" type="button" data-action="edit">${t('channel.edit')}</button>
         <button class="secondary-button danger-button" type="button" data-action="delete">${t('channel.delete')}</button>
-      </div>`).join('') : `<div class="empty-state">${t('channel.none')}</div>`;
+      </div>
+      <div class="result-slot" data-result-for="${escapeHtml(channel.id)}"></div>`).join('') : `<div class="empty-state">${t('channel.none')}</div>`;
     $('#providerGrid').innerHTML = Object.keys(PROVIDERS).map((provider) => `<button class="provider-button" type="button" data-provider="${provider}">${icon(provider)}<span>${escapeHtml(t(`provider.${provider}`))}</span></button>`).join('');
   }
 
@@ -79,6 +113,7 @@ export function setupChannels({ call, getSettings, saveSettings }) {
     $('#channelName').placeholder = t('channel.namePlaceholder');
     EVENTS.forEach((event) => { $(`#channelEvent-${event}`).checked = channel.events.includes(event); });
     setStatus('#channelDialogStatus', '');
+    showResult($('#channelResult'), null);
     dialog.showModal();
     $(`#channel-${provider.fields[0]}`)?.focus();
   }
@@ -100,15 +135,17 @@ export function setupChannels({ call, getSettings, saveSettings }) {
     const index = channels.findIndex((item) => item.id && item.id === channel.id);
     if (index >= 0) channels[index] = channel; else channels.push(channel);
     try { await persist(channels, t('channel.saved')); dialog.close(); }
-    catch (error) { setStatus('#channelDialogStatus', translateMessage(error), true); }
+    catch (error) { setStatus('#channelDialogStatus', ''); showResult($('#channelResult'), failure(t('result.saveFailed'), error, channel.provider)); }
   }
 
   async function testDialog() {
     const button = $('#channelTest'); button.disabled = true;
+    const channel = readDialog();
+    showResult($('#channelResult'), null);
     setStatus('#channelDialogStatus', t('channel.testing'));
-    try { await call('test_channel', { channel: readDialog() }); setStatus('#channelDialogStatus', t('channel.testOk')); }
-    catch (error) { setStatus('#channelDialogStatus', translateMessage(error), true); }
-    finally { button.disabled = false; }
+    try { await call('test_channel', { channel }); showResult($('#channelResult'), { ok: true, title: t('result.testOk'), message: t('result.testOkHint', { app: t(`provider.${channel.provider}`) }) }); }
+    catch (error) { showResult($('#channelResult'), failure(t('result.testFailed'), error, channel.provider)); }
+    finally { button.disabled = false; setStatus('#channelDialogStatus', ''); }
   }
 
   async function detectChat() {
@@ -134,7 +171,14 @@ export function setupChannels({ call, getSettings, saveSettings }) {
       if (action === 'edit') openDialog(channel, false);
       if (action === 'toggle') await persist(channels.map((item) => (item.id === channel.id ? { ...item, enabled: event.target.checked } : item)), t('channel.saved'));
       if (action === 'delete' && window.confirm(t('channel.deleteConfirm', { name: channelName(channel) }))) await persist(channels.filter((item) => item.id !== channel.id), t('channel.deleted'));
-      if (action === 'test') { setStatus('#settingsStatus', t('channel.testing')); await call('test_channel', { channel }); setStatus('#settingsStatus', t('channel.testOk')); }
+      if (action === 'test') {
+        const slot = $(`[data-result-for="${CSS.escape(channel.id)}"]`);
+        const button = event.target.closest('button'); button.disabled = true;
+        showResult(slot, { ok: true, title: t('channel.testing') });
+        try { await call('test_channel', { channel }); showResult(slot, { ok: true, title: t('result.testOk'), message: t('result.testOkHint', { app: t(`provider.${channel.provider}`) }) }); }
+        catch (error) { showResult(slot, failure(`${t('result.testFailed')} · ${channelName(channel)}`, error, channel.provider)); }
+        finally { button.disabled = false; }
+      }
     } catch (error) { setStatus('#settingsStatus', translateMessage(error), true); renderList(); }
   }
 
@@ -151,5 +195,20 @@ export function setupChannels({ call, getSettings, saveSettings }) {
     }
   });
 
-  return { renderList };
+  /** "Test all channels": one line per channel, with the cause of each failure. */
+  async function testAll(target) {
+    showResult(target, { ok: true, title: t('channel.testing') });
+    try {
+      const results = await call('send_test_notification');
+      const failed = results.filter((item) => item.error);
+      const items = results.map((item) => ({ ok: !item.error, text: item.error
+        ? `${item.name} — ${describeError(item.error, item.provider).message}${describeError(item.error, item.provider).reply ? ` (${describeError(item.error, item.provider).reply})` : ''}`
+        : `${item.name} — ${t('result.testOk')}` }));
+      showResult(target, failed.length
+        ? { ok: false, title: t('result.someFailed', { failed: failed.length, count: results.length }), hint: describeError(failed[0].error, failed[0].provider).hint, items }
+        : { ok: true, title: t('result.allOk', { count: results.length }), items });
+    } catch (error) { showResult(target, failure(t('result.testFailed'), error)); }
+  }
+
+  return { renderList, testAll };
 }
