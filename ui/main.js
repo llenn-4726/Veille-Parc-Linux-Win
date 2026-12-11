@@ -296,13 +296,32 @@ function renderMobileAccess() {
   $('#mobileToggle').className = enabled ? 'secondary-button' : 'primary-button';
   $('#mobileToken').textContent = token;
   const addresses = (localMetrics?.network.interfaces || []).filter((entry) => entry.ip.includes('.'));
-  $('#mobileAddress').innerHTML = addresses.length ? addresses.map((entry) => `<span class="address-chip">${escapeHtml(entry.ip)}:${port}</span>`).join('') : `<span class="address-chip">${t('pairing.noIpv4')}</span>`;
+  const chips = (format) => (addresses.length ? addresses.map((entry) => `<span class="address-chip">${escapeHtml(format(entry.ip))}</span>`).join('') : `<span class="address-chip">${t('pairing.noIpv4')}</span>`);
+  $('#mobileAddress').innerHTML = chips((ip) => `${ip}:${port}`);
+  // HTTPS endpoint: shown only once it is listening. The fingerprint is split in two lines of 16 bytes.
+  const { tlsPort, fingerprint, allowRemote } = mobileAccess;
+  $('#mobileTlsFields').hidden = !tlsPort;
+  $('#mobileTlsHint').textContent = tlsPort ? t('mobile.fingerprintHint') : t('mobile.httpsUnavailable');
+  if (tlsPort) {
+    $('#mobileHttpsAddress').innerHTML = chips((ip) => `https://${ip}:${tlsPort}`);
+    $('#mobileFingerprint').textContent = fingerprint.length > 48 ? `${fingerprint.slice(0, 47)}\n${fingerprint.slice(48)}` : fingerprint;
+  }
+  $('#mobileRemote').checked = Boolean(allowRemote);
+  $('#mobileRemote').disabled = !tlsPort;
+  $('#mobileRemoteHint').textContent = allowRemote ? t('mobile.remoteOnHint', { port: tlsPort || 38742 }) : t('mobile.remoteHint');
+  $('.remote-toggle').classList.toggle('remote-on', Boolean(allowRemote));
 }
 async function loadMobileAccess() { try { mobileAccess = await call('get_mobile_access'); renderMobileAccess(); } catch { /* the pairing code above already reports errors */ } }
 async function toggleMobileAccess() {
   if (!mobileAccess) return;
   try { await call('set_mobile_access', { enabled: !mobileAccess.enabled }); $('#mobileStatus').textContent = ''; await loadMobileAccess(); }
   catch (error) { $('#mobileStatus').textContent = errorText(error); }
+}
+async function setMobileRemote(event) {
+  const allowed = event.target.checked;
+  if (allowed && !window.confirm(t('mobile.remoteConfirm'))) { event.target.checked = false; return; }
+  try { await call('set_mobile_remote', { allowed }); $('#mobileStatus').textContent = allowed ? t('mobile.remoteEnabled') : t('mobile.remoteDisabled'); await loadMobileAccess(); }
+  catch (error) { event.target.checked = !allowed; $('#mobileStatus').textContent = errorText(error); }
 }
 async function regenerateMobileToken() {
   if (!window.confirm(t('mobile.regenerateConfirm'))) return;
@@ -480,6 +499,11 @@ $('#copyToken').addEventListener('click', async () => {
 });
 $('#mobileToggle').addEventListener('click', toggleMobileAccess);
 $('#mobileRegenerate').addEventListener('click', regenerateMobileToken);
+$('#mobileRemote').addEventListener('change', setMobileRemote);
+$('#copyMobileFingerprint').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(mobileAccess?.fingerprint || ''); $('#copyMobileFingerprint').textContent = t('pairing.copied'); setTimeout(() => ($('#copyMobileFingerprint').textContent = t('mobile.copyFingerprint')), 1500); }
+  catch { $('#copyMobileFingerprint').textContent = t('pairing.selectCode'); }
+});
 $('#copyMobileToken').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('#mobileToken').textContent); $('#copyMobileToken').textContent = t('pairing.copied'); setTimeout(() => ($('#copyMobileToken').textContent = t('pairing.copy')), 1500); }
   catch { $('#copyMobileToken').textContent = t('pairing.selectCode'); }

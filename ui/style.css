@@ -296,6 +296,16 @@ body.locked .auth-screen { display: grid; place-items: center; min-height: 100vh
 .mobile-fields .address-list, .mobile-fields .token-row { margin-top: 8px; }
 #mobileDetails .settings-help { margin: 12px 0 0; }
 .mobile-card .settings-actions { margin-top: 16px; }
+.mobile-secure { margin-top: 16px; padding-top: 2px; border-top: 1px solid var(--border); }
+.mobile-secure .mobile-fields { margin-top: 14px; }
+.token-row code.fingerprint { font-size: 11px; letter-spacing: 0; line-height: 1.5; white-space: pre-line; }
+.remote-toggle { display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-small); background: var(--surface-muted); cursor: pointer; }
+.remote-toggle input { margin-top: 2px; accent-color: var(--accent); }
+.remote-toggle input:disabled + span { opacity: 0.55; }
+.remote-toggle strong { display: block; font-size: 13px; font-weight: 600; }
+.remote-toggle small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.remote-toggle.remote-on { border-color: var(--warn-border); background: var(--warn-soft); }
+.remote-toggle.remote-on small { color: var(--warn); }
 .event-muted { background: var(--surface-muted); color: var(--muted); border: 1px solid var(--border); }
 .phone-tag { background: var(--info-soft); color: var(--info); }
 .muted-value { color: var(--muted); }

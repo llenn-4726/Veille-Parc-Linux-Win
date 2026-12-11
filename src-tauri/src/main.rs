@@ -5,6 +5,7 @@ mod channels;
 mod history;
 mod inventory;
 mod maintenance;
+mod mobile_tls;
 mod tickets;
 mod totp;
 
@@ -33,6 +34,8 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 const HISTORY_MAX_POINTS: usize = 360;
 const REPORT_INTERVAL_SECS: u64 = 5;
 const RECEIVER_PORT: u16 = 38741;
+/// HTTPS endpoint for the phone app (read-only fleet view), with the console's own certificate.
+const MOBILE_TLS_PORT: u16 = 38742;
 /// Newest client version known to this console, by kind. A device that reports an older
 /// version, or none, is flagged as running an outdated agent.
 const AGENT_BASELINE: [(&str, &str); 3] = [("linux", "0.3.0"), ("windows", "0.4.0"), ("android", "1.1.0")];
@@ -301,6 +304,8 @@ struct AdminState {
     history: Arc<Mutex<history::History>>,
     maintenance: Arc<Mutex<maintenance::Windows>>,
     tickets: Arc<Mutex<tickets::Tickets>>,
+    /// SHA-256 fingerprint of the HTTPS certificate, set once the HTTPS endpoint is listening.
+    mobile_tls: Arc<Mutex<Option<String>>>,
 }
 
 impl AdminState {
@@ -330,12 +335,15 @@ const MOBILE_SESSION_GAP_SECS: u64 = 10 * 60;
 struct MobileAccess {
     enabled: bool,
     token: String,
+    /// Off: only phones on the local network (or a VPN) are answered. On: phones from other
+    /// networks are answered too, but only over HTTPS.
+    allow_remote: bool,
     #[serde(skip)]
     last_seen: HashMap<String, u64>,
 }
 
 impl Default for MobileAccess {
-    fn default() -> Self { Self { enabled: false, token: new_mobile_token(), last_seen: HashMap::new() } }
+    fn default() -> Self { Self { enabled: false, token: new_mobile_token(), allow_remote: false, last_seen: HashMap::new() } }
 }
 
 fn new_mobile_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]) }
@@ -355,7 +363,32 @@ fn save_mobile_access(config_dir: &Path, access: &MobileAccess) -> Result<(), St
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MobileAccessInfo { enabled: bool, token: String, port: u16 }
+struct MobileAccessInfo { enabled: bool, token: String, port: u16, tls_port: Option<u16>, fingerprint: Option<String>, allow_remote: bool }
+
+/// Addresses that cannot come straight from the Internet: private ranges, loopback, link-local,
+/// and 100.64.0.0/10 (carrier-grade NAT, also used by Tailscale and other VPNs). IPv6: loopback,
+/// unique local (fc00::/7), link-local (fe80::/10) and IPv4-mapped private addresses.
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || (a == 100 && (b & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_private_ip(std::net::IpAddr::V4(v4)),
+            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
+/// Why a phone at `source_ip` is refused before its code is even checked, if it is.
+/// `secure` is true for requests that came through the HTTPS endpoint.
+fn remote_refusal(access: &MobileAccess, source_ip: &str, secure: bool) -> Option<&'static str> {
+    if source_ip.parse().is_ok_and(is_private_ip) { return None; }
+    if !access.allow_remote { return Some("lan-only"); }
+    if !secure { return Some("https-required"); }
+    None
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1072,7 +1105,26 @@ fn get_agent_baseline(state: tauri::State<'_, AdminState>) -> Result<HashMap<Str
 fn get_mobile_access(state: tauri::State<'_, AdminState>) -> Result<MobileAccessInfo, String> {
     require_auth(&state)?;
     let access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
-    Ok(MobileAccessInfo { enabled: access.enabled, token: access.token.clone(), port: RECEIVER_PORT })
+    let fingerprint = state.mobile_tls.lock().ok().and_then(|tls| tls.clone());
+    Ok(MobileAccessInfo {
+        enabled: access.enabled, token: access.token.clone(), port: RECEIVER_PORT,
+        tls_port: fingerprint.as_ref().map(|_| MOBILE_TLS_PORT), fingerprint, allow_remote: access.allow_remote,
+    })
+}
+
+/// Lets phones outside the local network use the HTTPS endpoint. Off by default.
+#[tauri::command]
+fn set_mobile_remote(state: tauri::State<'_, AdminState>, allowed: bool) -> Result<(), String> {
+    require_auth(&state)?;
+    {
+        let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
+        if access.allow_remote == allowed { return Ok(()); }
+        access.allow_remote = allowed;
+        save_mobile_access(&state.config_dir, &access)?;
+    }
+    let username = admin_name(&state);
+    audit(&state, if allowed { "mobile_remote_enabled" } else { "mobile_remote_disabled" }, &username, if allowed { "detail.mobileRemoteOn" } else { "detail.mobileRemoteOff" });
+    Ok(())
 }
 
 #[tauri::command]
@@ -1551,11 +1603,14 @@ fn record_auth_failure(state: &AdminState, source_ip: &str, now: u64, mobile: bo
 }
 
 /// `GET /api/mobile/overview`: the fleet as the phone app shows it. Returns (status, body).
-/// 403 while phone access is off, 401 for a wrong code (counted like rejected pairing codes).
-fn mobile_overview(state: &AdminState, request: &tiny_http::Request, source_ip: &str, now: u64) -> (u16, String) {
-    let presented = request.headers().iter().find(|header| header.field.equiv("Authorization")).map(|header| header.value.as_str().to_owned()).unwrap_or_default();
+/// 403 while phone access is off or the network is not allowed (see `remote_refusal`),
+/// 401 for a wrong code (counted like rejected pairing codes). `presented` is the
+/// Authorization header; `secure` is true when the request came over HTTPS.
+fn mobile_overview(state: &AdminState, presented: &str, source_ip: &str, now: u64, secure: bool) -> (u16, String) {
     let new_session = {
         let Ok(mut access) = state.mobile.lock() else { return (500, r#"{"error":"unavailable"}"#.into()); };
+        // Network first: a refused address does not even learn whether phone access is on.
+        if let Some(reason) = remote_refusal(&access, source_ip, secure) { return (403, format!(r#"{{"error":"{reason}"}}"#)); }
         if !access.enabled { return (403, r#"{"error":"disabled"}"#.into()); }
         let expected = format!("Bearer {}", access.token);
         if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
@@ -1591,7 +1646,8 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
     let state_code;
     let mut response = if request.method() == &tiny_http::Method::Get && route == "/api/mobile/overview" {
-        let (code, body) = mobile_overview(state, &request, &source_ip, now);
+        let presented = request.headers().iter().find(|header| header.field.equiv("Authorization")).map(|header| header.value.as_str().to_owned()).unwrap_or_default();
+        let (code, body) = mobile_overview(state, &presented, &source_ip, now, false);
         state_code = code;
         tiny_http::Response::from_string(body).with_status_code(code)
             .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).expect("Header JSON valide"))
@@ -1706,6 +1762,47 @@ fn serve_requests(state: Arc<AdminState>, server: tiny_http::Server) {
     }
 }
 
+/// Answers one request that came through the HTTPS endpoint: only the fleet view exists there.
+fn handle_tls_request(state: &AdminState, request: &mobile_tls::Request) -> mobile_tls::Response {
+    let started = Instant::now();
+    let now = now_secs();
+    let source_ip = request.source_ip.to_canonical().to_string();
+    let known = request.path == "/api/mobile/overview";
+    let (status, body) = if known && request.method == "GET" {
+        mobile_overview(state, &request.authorization, &source_ip, now, true)
+    } else {
+        (404, r#"{"error":"not-found"}"#.into())
+    };
+    // Fixed labels: a path sent by an unknown client never becomes a new route in the statistics.
+    let route = if known { "HTTPS /api/mobile/overview" } else { "HTTPS (other)" };
+    let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    if let Ok(mut data) = state.data.lock() { add_request_metric(&state.config_dir, &mut data, now, &trace_id, route, status, elapsed); }
+    mobile_tls::Response { status, body }
+}
+
+/// Starts the HTTPS endpoint for the phone app. The certificate is created on first start.
+/// If it cannot start, the console works as before and the phone app keeps using plain HTTP.
+fn start_mobile_tls(state: Arc<AdminState>) {
+    thread::spawn(move || {
+        let identity = match mobile_tls::load_or_create(&state.config_dir, |path, bytes| write_private(path, bytes)) {
+            Ok(identity) => identity,
+            Err(error) => { eprintln!("Certificat HTTPS Veille-Parc indisponible : {error}"); return; }
+        };
+        let config = match mobile_tls::server_config(&identity) {
+            Ok(config) => config,
+            Err(error) => { eprintln!("Configuration HTTPS Veille-Parc invalide : {error}"); return; }
+        };
+        let listener = match std::net::TcpListener::bind(("0.0.0.0", MOBILE_TLS_PORT)) {
+            Ok(listener) => listener,
+            Err(error) => { eprintln!("Point d'accès HTTPS Veille-Parc indisponible : {error}"); return; }
+        };
+        if let Ok(mut tls) = state.mobile_tls.lock() { *tls = Some(identity.fingerprint.clone()); }
+        let handler_state = state.clone();
+        mobile_tls::serve(listener, config, MAX_IN_FLIGHT_REQUESTS, move |request| handle_tls_request(&handler_state, request));
+    });
+}
+
 fn start_monitor(state: Arc<AdminState>) {
     thread::spawn(move || {
         let mut ticks: u64 = 0;
@@ -1742,8 +1839,8 @@ fn main() {
             let history = Arc::new(Mutex::new(history::History::load(&config_dir, now)));
             let maintenance = Arc::new(Mutex::new(maintenance::load(&config_dir)));
             let tickets = Arc::new(Mutex::new(tickets::Tickets::load(&config_dir)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history, maintenance, tickets });
-            start_receiver(state.clone()); start_monitor(state.clone());
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history, maintenance, tickets, mobile_tls: Arc::new(Mutex::new(None)) });
+            start_receiver(state.clone()); start_mobile_tls(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
         })
@@ -1752,7 +1849,7 @@ fn main() {
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
             get_notification_settings, save_notification_settings, send_test_notification, test_channel, telegram_detect_chats,
             get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock,
-            get_mobile_access, set_mobile_access, regenerate_mobile_token,
+            get_mobile_access, set_mobile_access, regenerate_mobile_token, set_mobile_remote,
             get_device_profiles, save_device_profile, get_incident_history,
             get_maintenance, start_maintenance, end_maintenance,
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
@@ -1811,6 +1908,7 @@ mod tests {
             history: Arc::new(Mutex::new(history::History::default())),
             maintenance: Arc::new(Mutex::new(HashMap::new())),
             tickets: Arc::new(Mutex::new(tickets::Tickets::default())),
+            mobile_tls: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -2007,6 +2105,97 @@ mod tests {
         assert_eq!(get(address, "/api/mobile/overview", &mobile_token).0, 200);
         let connected = state.data.lock().unwrap().audit.iter().filter(|event| event.event_type == "mobile_connected").count();
         assert_eq!(connected, 1, "polling again soon is not a new connection");
+    }
+
+    #[test]
+    fn only_local_and_vpn_addresses_count_as_private() {
+        let private = ["10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.20", "127.0.0.1", "169.254.10.1", "100.64.0.1", "100.127.255.254", "::1", "fd12:3456::1", "fe80::1", "::ffff:192.168.1.20"];
+        let public = ["8.8.8.8", "172.32.0.1", "100.128.0.1", "100.63.255.255", "203.0.113.5", "2001:db8::1", "2a01:e0a::1", "::ffff:8.8.8.8"];
+        for ip in private { assert!(is_private_ip(ip.parse().unwrap()), "{ip} is private"); }
+        for ip in public { assert!(!is_private_ip(ip.parse().unwrap()), "{ip} is public"); }
+    }
+
+    #[test]
+    fn phones_outside_the_network_need_remote_access_and_https() {
+        let state = test_state();
+        let now = now_secs();
+        assert_eq!(mobile_overview(&state, "", "203.0.113.5", now, true).1, r#"{"error":"lan-only"}"#, "outsiders do not learn whether phone access is on");
+        let token = {
+            let mut access = state.mobile.lock().unwrap();
+            access.enabled = true;
+            format!("Bearer {}", access.token)
+        };
+        assert_eq!(mobile_overview(&state, &token, "192.168.1.20", now, false).0, 200, "plain HTTP stays available on the local network");
+        assert_eq!(mobile_overview(&state, &token, "203.0.113.5", now, true), (403, r#"{"error":"lan-only"}"#.to_string()));
+        assert_eq!(mobile_overview(&state, "Bearer wrong", "203.0.113.5", now, true).0, 403, "refused before the code is checked");
+        state.mobile.lock().unwrap().allow_remote = true;
+        assert_eq!(mobile_overview(&state, &token, "203.0.113.5", now, false), (403, r#"{"error":"https-required"}"#.to_string()));
+        assert_eq!(mobile_overview(&state, &token, "203.0.113.5", now, true).0, 200);
+        assert_eq!(mobile_overview(&state, "Bearer wrong", "203.0.113.5", now, true).0, 401);
+        let failures = state.data.lock().unwrap().audit.iter().filter(|event| event.event_type == "mobile_auth_failed").count();
+        assert_eq!(failures, 1, "only the wrong code that reached the check is counted");
+        let saved: MobileAccess = serde_json::from_str(r#"{"enabled":true,"token":"0123456789abcdef0123"}"#).unwrap();
+        assert!(!saved.allow_remote, "files written by older versions keep remote access off");
+    }
+
+    /// Accepts exactly one certificate, by SHA-256 fingerprint: what the phone app does.
+    #[derive(Debug)]
+    struct PinnedCertificate { fingerprint: String, provider: Arc<rustls::crypto::CryptoProvider> }
+
+    impl rustls::client::danger::ServerCertVerifier for PinnedCertificate {
+        fn verify_server_cert(&self, end_entity: &rustls::pki_types::CertificateDer<'_>, _: &[rustls::pki_types::CertificateDer<'_>], _: &rustls::pki_types::ServerName<'_>, _: &[u8], _: rustls::pki_types::UnixTime) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            if mobile_tls::fingerprint(end_entity) == self.fingerprint { Ok(rustls::client::danger::ServerCertVerified::assertion()) } else { Err(rustls::Error::General("certificate changed".into())) }
+        }
+        fn verify_tls12_signature(&self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(&self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> { self.provider.signature_verification_algorithms.supported_schemes() }
+    }
+
+    #[allow(deprecated)]
+    fn https_get(address: std::net::SocketAddr, fingerprint: &str, request: &str) -> std::io::Result<String> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = PinnedCertificate { fingerprint: fingerprint.into(), provider: provider.clone() };
+        let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap()
+            .dangerous().with_custom_certificate_verifier(Arc::new(verifier)).with_no_client_auth();
+        let connection = rustls::ClientConnection::new(Arc::new(config), "veille-parc".try_into().unwrap()).map_err(std::io::Error::other)?;
+        let mut tls = rustls::StreamOwned::new(connection, TcpStream::connect(address)?);
+        tls.write_all(request.as_bytes())?;
+        let mut response = String::new();
+        tls.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    #[test]
+    fn the_fleet_view_is_served_over_https_to_a_pinned_phone() {
+        let state = test_state();
+        let identity = mobile_tls::load_or_create(&state.config_dir, |path, bytes| write_private(path, bytes)).unwrap();
+        let config = mobile_tls::server_config(&identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handler_state = state.clone();
+        thread::spawn(move || mobile_tls::serve(listener, config, 4, move |request| handle_tls_request(&handler_state, request)));
+        let token = {
+            let mut access = state.mobile.lock().unwrap();
+            access.enabled = true;
+            access.token.clone()
+        };
+        let overview = format!("GET /api/mobile/overview HTTP/1.1\r\nHost: veille-parc\r\nAuthorization: Bearer {token}\r\n\r\n");
+        let response = https_get(address, &identity.fingerprint, &overview).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        assert!(serde_json::from_str::<serde_json::Value>(body).unwrap()["admin"]["hostName"].is_string());
+        let wrong = https_get(address, &identity.fingerprint, "GET /api/mobile/overview HTTP/1.1\r\nAuthorization: Bearer nope\r\n\r\n").unwrap();
+        assert!(wrong.starts_with("HTTP/1.1 401 "), "{wrong}");
+        let report = https_get(address, &identity.fingerprint, "POST /api/report HTTP/1.1\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert!(report.starts_with("HTTP/1.1 404 "), "reports are not accepted on the HTTPS endpoint yet");
+        let other_pin = "00:".repeat(31) + "00";
+        assert!(https_get(address, &other_pin, &overview).is_err(), "a phone that pinned another certificate refuses this one");
+        let routes: Vec<String> = state.data.lock().unwrap().requests.iter().map(|item| item.route.clone()).collect();
+        assert!(routes.contains(&"HTTPS /api/mobile/overview".to_string()) && routes.contains(&"HTTPS (other)".to_string()));
     }
 
     #[test]
