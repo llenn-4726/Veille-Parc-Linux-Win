@@ -49,6 +49,8 @@ On first launch, Veille-Parc asks you to create the administrator account (usern
 - Sign-ins, failures, sign-outs, automatic locks password changes and two-factor changes appear in the activity log.
 - **Forgotten password:** close Veille-Parc, delete `admin-account.json` from the configuration folder, then create a new account. Monitoring data is kept.
 
+**Appearance:** **Settings → Appearance** chooses the theme (System, which follows the light or dark mode of the computer, Light or Dark) and the accent colour (green, blue, violet, orange, pink, teal). The choice is saved with the console preferences and also applies to the sign-in screen.
+
 The configuration folder is `~/.config/fr.lycee.veilleparc/` on Linux and `%APPDATA%\fr.lycee.veilleparc\` on Windows.
 
 ## Features

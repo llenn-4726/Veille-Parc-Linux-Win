@@ -252,17 +252,26 @@ struct Preferences {
     language: String,
     /// Console locks after this many idle minutes; 0 disables auto-lock.
     auto_lock_minutes: u64,
+    /// "system" (follows the desktop), "light" or "dark".
+    theme: String,
+    /// Accent colour of the interface, one of ACCENTS.
+    accent: String,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Self { language: "en".into(), auto_lock_minutes: 15 } }
+    fn default() -> Self { Self { language: "en".into(), auto_lock_minutes: 15, theme: "system".into(), accent: "green".into() } }
 }
+
+const THEMES: [&str; 3] = ["system", "light", "dark"];
+const ACCENTS: [&str; 6] = ["green", "blue", "violet", "orange", "rose", "teal"];
 
 const PREFERENCES_FILE: &str = "preferences.json";
 
 fn load_preferences(config_dir: &Path) -> Preferences {
     let mut prefs: Preferences = fs::read_to_string(config_dir.join(PREFERENCES_FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     if prefs.language != "fr" { prefs.language = "en".into(); }
+    if !THEMES.contains(&prefs.theme.as_str()) { prefs.theme = "system".into(); }
+    if !ACCENTS.contains(&prefs.accent.as_str()) { prefs.accent = "green".into(); }
     prefs
 }
 
@@ -1159,6 +1168,8 @@ struct AuthStatus {
     two_factor: bool,
     /// Unused recovery codes; only given to a signed-in administrator.
     recovery_codes_left: usize,
+    theme: String,
+    accent: String,
 }
 
 fn audit(state: &AdminState, event_type: &str, username: &str, details: &str) {
@@ -1176,7 +1187,7 @@ fn get_auth_status(state: tauri::State<'_, AdminState>) -> AuthStatus {
     let record = account::load_account(&state.config_dir);
     let two_factor = record.as_ref().is_some_and(|record| record.totp.is_some());
     let recovery_codes_left = if authenticated { record.as_ref().and_then(|record| record.totp.as_ref()).map(|totp| totp.recovery_hashes.len()).unwrap_or(0) } else { 0 };
-    AuthStatus { account_exists: record.is_some(), authenticated, username, language: prefs.language, auto_lock_minutes: prefs.auto_lock_minutes, lockout_seconds, two_factor, recovery_codes_left }
+    AuthStatus { account_exists: record.is_some(), authenticated, username, language: prefs.language, auto_lock_minutes: prefs.auto_lock_minutes, lockout_seconds, two_factor, recovery_codes_left, theme: prefs.theme, accent: prefs.accent }
 }
 
 #[tauri::command]
@@ -1352,6 +1363,14 @@ fn save_preferences(state: &AdminState, update: impl FnOnce(&mut Preferences)) -
 fn set_language(state: tauri::State<'_, AdminState>, language: String) -> Result<(), String> {
     let language = if language == "fr" { "fr" } else { "en" };
     save_preferences(&state, |prefs| prefs.language = language.into())
+}
+
+/// Theme ("system", "light", "dark") and accent colour of the interface.
+#[tauri::command]
+fn set_appearance(state: tauri::State<'_, AdminState>, theme: String, accent: String) -> Result<(), String> {
+    require_auth(&state)?;
+    if !THEMES.contains(&theme.as_str()) || !ACCENTS.contains(&accent.as_str()) { return Err("error.settingsSave".into()); }
+    save_preferences(&state, |prefs| { prefs.theme = theme; prefs.accent = accent; })
 }
 
 #[tauri::command]
@@ -1738,7 +1757,7 @@ fn main() {
             get_maintenance, start_maintenance, end_maintenance,
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
             save_export, get_metric_aggregates, get_agent_baseline,
-            begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes
+            begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes, set_appearance
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -1793,6 +1812,22 @@ mod tests {
             maintenance: Arc::new(Mutex::new(HashMap::new())),
             tickets: Arc::new(Mutex::new(tickets::Tickets::default())),
         })
+    }
+
+    #[test]
+    fn unknown_appearance_values_fall_back_to_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("veille-parc-prefs-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(PREFERENCES_FILE), r#"{"language":"fr","autoLockMinutes":5}"#).unwrap();
+        let prefs = load_preferences(&dir);
+        assert_eq!((prefs.language.as_str(), prefs.theme.as_str(), prefs.accent.as_str()), ("fr", "system", "green"));
+        fs::write(dir.join(PREFERENCES_FILE), r#"{"theme":"neon","accent":"url(x)"}"#).unwrap();
+        let prefs = load_preferences(&dir);
+        assert_eq!((prefs.theme.as_str(), prefs.accent.as_str()), ("system", "green"));
+        fs::write(dir.join(PREFERENCES_FILE), r#"{"theme":"dark","accent":"teal"}"#).unwrap();
+        let prefs = load_preferences(&dir);
+        assert_eq!((prefs.theme.as_str(), prefs.accent.as_str()), ("dark", "teal"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

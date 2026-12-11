@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { applyAppearance, setupAppearance } from './appearance.js';
 import { setupInventory } from './inventory.js';
 import { setupIncidents } from './incidents.js';
 import { setupMaintenance } from './maintenance.js';
@@ -102,9 +103,11 @@ function renderAccount() {
   $('#accountHelp').textContent = t('settings.accountHelp', { name });
   $('#autoLockMinutes').value = auth.autoLockMinutes;
   twoFactor.render();
+  appearance.render();
 }
 async function openConsole() {
   auth = await invoke('get_auth_status');
+  applyAppearance(auth);
   document.body.classList.remove('locked');
   renderAccount();
   showView(currentView);
@@ -348,6 +351,7 @@ const ticketsUi = setupTickets({ call, $, escapeHtml, inventory, toast, devices:
 const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory, ticketsFor: (recordId) => ticketsUi.forIncident(recordId) });
 const exporter = setupExport({ call, toast });
 const agents = setupAgents({ call, escapeHtml });
+const appearance = setupAppearance({ call, $, escapeHtml });
 const twoFactor = setupTwoFactor({ call, $, escapeHtml, getAuth: () => auth, refreshAuth: async () => { auth = await invoke('get_auth_status'); twoFactor.render(); } });
 let notificationSettings = null;
 const channelsUi = setupChannels({
@@ -493,6 +497,7 @@ $('#refreshPerformance').addEventListener('click', refreshPerformance);
 
 async function start() {
   try { auth = await invoke('get_auth_status'); } catch { /* keep defaults */ }
+  if (auth.theme) applyAppearance(auth);
   setLanguage(auth.language);
   fillLanguageSelects();
   if (auth.authenticated) await openConsole(); else showAuth();
