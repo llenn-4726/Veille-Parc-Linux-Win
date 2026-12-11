@@ -1,6 +1,10 @@
 # Veille-Parc
 
-<img width="500" height="460" alt="Logo éco-tech _ planète terminale et arbres" src="https://github.com/user-attachments/assets/65b1cfd4-4fcb-43ab-8677-51bfb1f73802" />
+<h1 align="center">Mon Projet</h1>
+
+<p align="center">
+  <img width="500" height="460" alt="Eco-tech logo: terminal planet and trees" src="https://github.com/user-attachments/assets/65b1cfd4-4fcb-43ab-8677-51bfb1f73802" />
+</p>
 
 *[English version](README.md)*
 
