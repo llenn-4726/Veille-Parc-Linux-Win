@@ -19,6 +19,12 @@ tiny_http = "0.12"
 uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.11.27", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 argon2 = "0.5"
+# Two-factor authentication (TOTP, RFC 6238) and its QR code, drawn as SVG without image libraries.
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+getrandom = "0.2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # Argon2 est volontairement coûteux : sans optimisation, la connexion prendrait
 # plusieurs secondes en mode développement.

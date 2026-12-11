@@ -45,7 +45,8 @@ On first launch, Veille-Parc asks you to create the administrator account (usern
 - The password is stored as an Argon2id hash in `admin-account.json`, readable only by your user on Linux.
 - After 5 failed sign-ins, attempts are blocked for 30 seconds, then for twice as long after each new failure (up to 15 minutes).
 - The console locks itself after 15 minutes without keyboard or mouse activity. Change the delay, or disable it with 0, in **Settings**. The **Lock** button in the sidebar locks it immediately.
-- Sign-ins, failures, sign-outs, automatic locks and password changes appear in the activity log.
+- **Two-factor authentication (optional):** in **Settings**, **Turn on two-factor authentication** shows a QR code to scan with an authenticator app (Google Authenticator, Microsoft Authenticator, Authy, FreeOTP…), then asks for a first code. Signing in then needs the password and the 6-digit code of the app. Ten single-use recovery codes are shown once, to sign in without the phone; **New recovery codes** replaces them. Turning 2FA off needs the password and a code. Codes follow RFC 6238 (30 seconds, one step of clock drift allowed); a code cannot be used twice, and a wrong code counts as a failed sign-in. The secret is kept in `admin-account.json`; only a hash of each recovery code is kept.
+- Sign-ins, failures, sign-outs, automatic locks password changes and two-factor changes appear in the activity log.
 - **Forgotten password:** close Veille-Parc, delete `admin-account.json` from the configuration folder, then create a new account. Monitoring data is kept.
 
 The configuration folder is `~/.config/fr.lycee.veilleparc/` on Linux and `%APPDATA%\fr.lycee.veilleparc\` on Windows.

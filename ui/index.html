@@ -21,6 +21,7 @@
         <form id="authForm" class="auth-form" autocomplete="off">
           <label class="setting-field"><span data-i18n="auth.username">Username</span><input id="authUsername" autocomplete="username" required maxlength="32" /></label>
           <label class="setting-field"><span data-i18n="auth.password">Password</span><input id="authPassword" type="password" autocomplete="current-password" required /></label>
+          <label class="setting-field" id="authCodeField" hidden><span data-i18n="auth.code"></span><input id="authCode" autocomplete="one-time-code" maxlength="12" spellcheck="false" /><small class="field-hint" data-i18n="auth.codeHint"></small></label>
           <label class="setting-field" id="authConfirmField"><span data-i18n="auth.confirmPassword">Confirm password</span><input id="authConfirm" type="password" autocomplete="new-password" /></label>
           <p id="authRule" class="settings-help" data-i18n="auth.passwordRule">At least 8 characters.</p>
           <button class="primary-button auth-submit" id="authSubmit" type="submit"></button>
@@ -211,6 +212,44 @@
               </div>
               <div class="settings-actions"><button class="primary-button" type="submit" data-i18n="settings.changePassword"></button><button class="secondary-button" id="signOutButton" type="button" data-i18n="settings.signOut"></button><span id="passwordStatus" role="status"></span></div>
             </form>
+
+            <h3 data-i18n="tfa.title"></h3>
+            <p class="settings-help" data-i18n="tfa.help"></p>
+            <p id="tfaState" class="tfa-state"></p>
+            <div id="tfaOff"><button class="secondary-button" id="tfaStart" type="button" data-i18n="tfa.start"></button></div>
+            <div id="tfaSetup" class="tfa-setup" hidden>
+              <div id="tfaQr" class="tfa-qr" role="img" data-i18n-aria="tfa.qrLabel"></div>
+              <div class="tfa-setup-steps">
+                <ol>
+                  <li data-i18n="tfa.step1"></li>
+                  <li data-i18n="tfa.step2"></li>
+                  <li data-i18n="tfa.step3"></li>
+                </ol>
+                <p class="settings-help"><span data-i18n="tfa.manual"></span> <code id="tfaSecret" class="tfa-secret"></code></p>
+                <form id="tfaConfirmForm" class="inline-form" autocomplete="off">
+                  <label class="setting-field"><span data-i18n="tfa.code"></span><input id="tfaConfirmCode" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required /></label>
+                  <button class="primary-button" type="submit" data-i18n="tfa.confirm"></button>
+                  <button class="secondary-button" id="tfaCancel" type="button" data-i18n="channel.cancel"></button>
+                </form>
+              </div>
+            </div>
+            <div id="tfaCodes" class="tfa-codes-box" hidden>
+              <p class="tfa-warning" data-i18n="tfa.codesWarning"></p>
+              <ul id="tfaCodeList" class="tfa-codes"></ul>
+              <div class="settings-actions"><button class="secondary-button" id="tfaCopyCodes" type="button" data-i18n="tfa.copy"></button><button class="primary-button" id="tfaCodesDone" type="button" data-i18n="tfa.saved"></button></div>
+            </div>
+            <div id="tfaOn" hidden>
+              <form id="tfaRenewForm" class="inline-form" autocomplete="off">
+                <label class="setting-field"><span data-i18n="tfa.code"></span><input id="tfaRenewCode" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required /></label>
+                <button class="secondary-button" type="submit" data-i18n="tfa.renew"></button>
+              </form>
+              <form id="tfaDisableForm" class="inline-form tfa-disable" autocomplete="off">
+                <label class="setting-field"><span data-i18n="settings.currentPassword"></span><input id="tfaDisablePassword" type="password" autocomplete="current-password" required /></label>
+                <label class="setting-field"><span data-i18n="tfa.codeOrRecovery"></span><input id="tfaDisableCode" autocomplete="one-time-code" maxlength="12" required /></label>
+                <button class="secondary-button danger-button" type="submit" data-i18n="tfa.disable"></button>
+              </form>
+            </div>
+            <p id="tfaStatus" class="channel-status" role="status"></p>
           </div>
         </section>
         <footer data-i18n="footer"></footer>

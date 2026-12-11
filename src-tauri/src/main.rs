@@ -6,6 +6,7 @@ mod history;
 mod inventory;
 mod maintenance;
 mod tickets;
+mod totp;
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use serde::{Deserialize, Serialize};
@@ -1152,7 +1153,13 @@ fn get_pairing_token(state: tauri::State<'_, AdminState>) -> Result<String, Stri
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AuthStatus { account_exists: bool, authenticated: bool, username: Option<String>, language: String, auto_lock_minutes: u64, lockout_seconds: u64 }
+struct AuthStatus {
+    account_exists: bool, authenticated: bool, username: Option<String>, language: String, auto_lock_minutes: u64, lockout_seconds: u64,
+    /// The sign-in screen then asks for the code straight away.
+    two_factor: bool,
+    /// Unused recovery codes; only given to a signed-in administrator.
+    recovery_codes_left: usize,
+}
 
 fn audit(state: &AdminState, event_type: &str, username: &str, details: &str) {
     if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, event_type, "", username, "", details, now_secs()); }
@@ -1166,7 +1173,10 @@ fn get_auth_status(state: tauri::State<'_, AdminState>) -> AuthStatus {
     let auth = state.auth.lock();
     let username = if authenticated { auth.as_ref().ok().and_then(|auth| auth.session.as_ref().map(|session| session.username.clone())) } else { None };
     let lockout_seconds = auth.map(|auth| auth.lockout_remaining(now_secs())).unwrap_or(0);
-    AuthStatus { account_exists: account::load_account(&state.config_dir).is_some(), authenticated, username, language: prefs.language, auto_lock_minutes: prefs.auto_lock_minutes, lockout_seconds }
+    let record = account::load_account(&state.config_dir);
+    let two_factor = record.as_ref().is_some_and(|record| record.totp.is_some());
+    let recovery_codes_left = if authenticated { record.as_ref().and_then(|record| record.totp.as_ref()).map(|totp| totp.recovery_hashes.len()).unwrap_or(0) } else { 0 };
+    AuthStatus { account_exists: record.is_some(), authenticated, username, language: prefs.language, auto_lock_minutes: prefs.auto_lock_minutes, lockout_seconds, two_factor, recovery_codes_left }
 }
 
 #[tauri::command]
@@ -1176,7 +1186,7 @@ async fn create_admin_account(state: tauri::State<'_, AdminState>, username: Str
     account::validate_password(&password)?;
     if account::load_account(&state.config_dir).is_some() { return Err("error.accountExists".into()); }
     let hash = tauri::async_runtime::spawn_blocking(move || account::hash_password(&password)).await.map_err(|_| "error.accountSave".to_string())??;
-    let record = account::AdminAccount { username: username.clone(), password_hash: hash, created_at: now_secs() };
+    let record = account::AdminAccount { username: username.clone(), password_hash: hash, created_at: now_secs(), totp: None };
     account::save_account(&state.config_dir, &record, write_private)?;
     state.auth.lock().map_err(|_| "error.accountSave".to_string())?.record_success(&username, now_secs());
     audit(&state, "admin_account_created", &username, "detail.accountCreated");
@@ -1184,28 +1194,45 @@ async fn create_admin_account(state: tauri::State<'_, AdminState>, username: Str
 }
 
 #[tauri::command]
-async fn login(state: tauri::State<'_, AdminState>, username: String, password: String) -> Result<(), String> {
+async fn login(state: tauri::State<'_, AdminState>, username: String, password: String, code: Option<String>) -> Result<(), String> {
     let now = now_secs();
     let remaining = state.auth.lock().map(|auth| auth.lockout_remaining(now)).unwrap_or(0);
     if remaining > 0 { return Err(format!("error.lockedOut|{remaining}")); }
-    let Some(record) = account::load_account(&state.config_dir) else { return Err("error.noAccount".into()); };
+    let Some(mut record) = account::load_account(&state.config_dir) else { return Err("error.noAccount".into()); };
+    let code = code.unwrap_or_default();
+    // Asked before checking the password, so the answer says nothing about the password.
+    if record.totp.is_some() && code.trim().is_empty() { return Err("error.totpRequired".into()); }
     let username = username.trim().to_owned();
     let hash = record.password_hash.clone();
     // The password is always checked, even for a wrong username, so timing reveals nothing.
     let password_ok = tauri::async_runtime::spawn_blocking(move || account::verify_password(&password, &hash)).await.unwrap_or(false);
-    let ok = password_ok && username == record.username;
+    let mut ok = password_ok && username == record.username;
+    let mut recovery_used = false;
+    if ok {
+        if let Some(config) = record.totp.as_mut() {
+            match totp::check(config, &code, now_secs()) {
+                Some(recovery) => { recovery_used = recovery; account::save_account(&state.config_dir, &record, write_private)?; }
+                None => ok = false,
+            }
+        }
+    }
     let mut auth = state.auth.lock().map_err(|_| "error.loginFailed".to_string())?;
     if ok {
         auth.record_success(&record.username, now_secs());
         drop(auth);
         audit(&state, "admin_login", &record.username, "detail.adminLogin");
+        if recovery_used {
+            let left = record.totp.as_ref().map(|config| config.recovery_hashes.len()).unwrap_or(0);
+            audit(&state, "admin_recovery_code_used", &record.username, &format!("detail.recoveryLeft|{left}"));
+        }
         Ok(())
     } else {
         auth.record_failure(now_secs());
         let remaining = auth.lockout_remaining(now_secs());
         drop(auth);
         audit(&state, "admin_login_failed", &username.chars().take(32).collect::<String>(), "detail.adminLoginFailed");
-        Err(if remaining > 0 { format!("error.lockedOut|{remaining}") } else { "error.invalidCredentials".into() })
+        let wrong = if record.totp.is_some() { "error.invalidCredentialsCode" } else { "error.invalidCredentials" };
+        Err(if remaining > 0 { format!("error.lockedOut|{remaining}") } else { wrong.into() })
     }
 }
 
@@ -1242,6 +1269,75 @@ async fn change_password(state: tauri::State<'_, AdminState>, current_password: 
         }
         Err(error) => { audit(&state, "admin_login_failed", &record.username, "detail.passwordChangeRejected"); Err(error) }
     }
+}
+
+// ---------- Two-factor authentication ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TotpSetup { secret: String, uri: String, qr_svg: String }
+
+/// Starts the setup: a new secret, shown as a QR code until a first code confirms it.
+#[tauri::command]
+fn begin_totp_setup(state: tauri::State<'_, AdminState>) -> Result<TotpSetup, String> {
+    require_auth(&state)?;
+    let record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
+    if record.totp.is_some() { return Err("error.totpAlreadyOn".into()); }
+    let secret = totp::new_secret()?;
+    let uri = totp::uri(&secret, &record.username);
+    let qr_svg = totp::qr_svg(&uri)?;
+    state.auth.lock().map_err(|_| "error.totpSetup".to_string())?.pending_totp = Some(secret.clone());
+    Ok(TotpSetup { secret, uri, qr_svg })
+}
+
+/// Turns 2FA on once the app shows a valid code. Returns the recovery codes, shown only once.
+fn confirm_totp_for(state: &AdminState, code: &str, now: u64) -> Result<Vec<String>, String> {
+    let secret = state.auth.lock().ok().and_then(|auth| auth.pending_totp.clone()).ok_or_else(|| "error.totpSetup".to_string())?;
+    let step = totp::verify(&secret, code, now, 0).ok_or_else(|| "error.totpInvalid".to_string())?;
+    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
+    let (codes, hashes) = totp::new_recovery_codes()?;
+    record.totp = Some(totp::TotpConfig { secret, enabled_at: now, last_step: step, recovery_hashes: hashes });
+    account::save_account(&state.config_dir, &record, write_private)?;
+    if let Ok(mut auth) = state.auth.lock() { auth.pending_totp = None; }
+    audit(state, "admin_2fa_enabled", &record.username, "detail.twoFactorEnabled");
+    Ok(codes)
+}
+
+#[tauri::command]
+fn confirm_totp_setup(state: tauri::State<'_, AdminState>, code: String) -> Result<Vec<String>, String> {
+    require_auth(&state)?;
+    confirm_totp_for(&state, &code, now_secs())
+}
+
+/// Turns 2FA off: needs the password and a code (or a recovery code).
+#[tauri::command]
+async fn disable_totp(state: tauri::State<'_, AdminState>, password: String, code: String) -> Result<(), String> {
+    require_auth(&state)?;
+    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
+    let hash = record.password_hash.clone();
+    let password_ok = tauri::async_runtime::spawn_blocking(move || account::verify_password(&password, &hash)).await.unwrap_or(false);
+    if !password_ok { audit(&state, "admin_login_failed", &record.username, "detail.twoFactorChangeRejected"); return Err("error.wrongPassword".into()); }
+    let config = record.totp.as_mut().ok_or_else(|| "error.totpOff".to_string())?;
+    if totp::check(config, &code, now_secs()).is_none() { audit(&state, "admin_login_failed", &record.username, "detail.twoFactorChangeRejected"); return Err("error.totpInvalid".into()); }
+    record.totp = None;
+    account::save_account(&state.config_dir, &record, write_private)?;
+    audit(&state, "admin_2fa_disabled", &record.username, "detail.twoFactorDisabled");
+    Ok(())
+}
+
+/// Replaces the recovery codes (the old ones stop working). Needs a current code.
+#[tauri::command]
+fn regenerate_recovery_codes(state: tauri::State<'_, AdminState>, code: String) -> Result<Vec<String>, String> {
+    require_auth(&state)?;
+    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
+    let config = record.totp.as_mut().ok_or_else(|| "error.totpOff".to_string())?;
+    let step = totp::verify(&config.secret, &code, now_secs(), config.last_step).ok_or_else(|| "error.totpInvalid".to_string())?;
+    let (codes, hashes) = totp::new_recovery_codes()?;
+    config.last_step = step;
+    config.recovery_hashes = hashes;
+    account::save_account(&state.config_dir, &record, write_private)?;
+    audit(&state, "admin_recovery_codes_renewed", &record.username, "detail.recoveryRenewed");
+    Ok(codes)
 }
 
 fn save_preferences(state: &AdminState, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
@@ -1641,7 +1737,8 @@ fn main() {
             get_device_profiles, save_device_profile, get_incident_history,
             get_maintenance, start_maintenance, end_maintenance,
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
-            save_export, get_metric_aggregates, get_agent_baseline
+            save_export, get_metric_aggregates, get_agent_baseline,
+            begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -1696,6 +1793,26 @@ mod tests {
             maintenance: Arc::new(Mutex::new(HashMap::new())),
             tickets: Arc::new(Mutex::new(tickets::Tickets::default())),
         })
+    }
+
+    #[test]
+    fn two_factor_is_turned_on_by_a_first_valid_code() {
+        let state = test_state();
+        let record = account::AdminAccount { username: "admin".into(), password_hash: account::hash_password("password123").unwrap(), created_at: 0, totp: None };
+        account::save_account(&state.config_dir, &record, write_private).unwrap();
+        assert_eq!(confirm_totp_for(&state, "123456", 0).unwrap_err(), "error.totpSetup", "no setup started");
+        let secret = totp::new_secret().unwrap();
+        state.auth.lock().unwrap().pending_totp = Some(secret.clone());
+        let now = 1_700_000_000;
+        let key = totp::base32_decode(&secret).unwrap();
+        let wrong = format!("{:06}", totp::code_at(&key, now / totp::STEP_SECS + 10));
+        assert_eq!(confirm_totp_for(&state, &wrong, now).unwrap_err(), "error.totpInvalid");
+        let right = format!("{:06}", totp::code_at(&key, now / totp::STEP_SECS));
+        let codes = confirm_totp_for(&state, &right, now).unwrap();
+        assert_eq!(codes.len(), 10);
+        let saved = account::load_account(&state.config_dir).unwrap().totp.unwrap();
+        assert_eq!((saved.secret, saved.last_step, saved.recovery_hashes.len()), (secret, now / totp::STEP_SECS, 10));
+        assert!(state.auth.lock().unwrap().pending_totp.is_none());
     }
 
     #[test]
