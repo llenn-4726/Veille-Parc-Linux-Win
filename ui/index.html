@@ -131,6 +131,14 @@
                 <div><div class="metric-label" data-i18n="mobile.code"></div><div class="token-row"><code id="mobileToken"></code><button id="copyMobileToken" type="button" data-i18n="pairing.copy"></button></div></div>
               </div>
               <p class="settings-help" data-i18n="mobile.codeHint"></p>
+              <div class="mobile-secure">
+                <div id="mobileTlsFields" class="mobile-fields">
+                  <div><div class="metric-label" data-i18n="mobile.httpsAddress"></div><div id="mobileHttpsAddress" class="address-list"></div></div>
+                  <div><div class="metric-label" data-i18n="mobile.fingerprint"></div><div class="token-row"><code id="mobileFingerprint" class="fingerprint"></code><button id="copyMobileFingerprint" type="button" data-i18n="mobile.copyFingerprint"></button></div></div>
+                </div>
+                <p id="mobileTlsHint" class="settings-help"></p>
+                <label class="remote-toggle"><input type="checkbox" id="mobileRemote" /><span><strong data-i18n="mobile.remote"></strong><small id="mobileRemoteHint"></small></span></label>
+              </div>
             </div>
             <div class="settings-actions"><button id="mobileToggle" class="primary-button" type="button"></button><button id="mobileRegenerate" class="secondary-button" type="button" data-i18n="mobile.regenerate" hidden></button><span id="mobileStatus" role="status"></span></div>
           </div>
