@@ -8,6 +8,8 @@
 
 *[Version française](README.fr.md)*
 
+Other editions: [Veille-Parc for Windows](https://github.com/llenn-4726/Veille-Parc-Windows) (Windows installers and a Windows client) and [Veille-Parc-Android](https://github.com/llenn-4726/Veille-Parc-Android) (phone app).
+
 Cross-platform desktop application for monitoring the school's computer fleet. It uses a native Tauri 2 window, a JavaScript interface and a Rust backend. The interface is in English by default; French can be selected on the sign-in screen or in **Settings**.
 
 ## Set up the environment
