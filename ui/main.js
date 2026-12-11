@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { setupInventory } from './inventory.js';
 import { setupIncidents } from './incidents.js';
 import { setupMaintenance } from './maintenance.js';
+import { setupAgents } from './agents.js';
 import { setupTickets } from './tickets.js';
 import { setupExport, csvDate } from './csv-export.js';
 import { setupChannels } from './channels.js';
@@ -102,7 +103,7 @@ async function openConsole() {
   document.body.classList.remove('locked');
   renderAccount();
   showView(currentView);
-  refreshLocal(); refreshClients(); loadToken(); incidentsUi.refresh(); ticketsUi.load();
+  refreshLocal(); refreshClients(); loadToken(); incidentsUi.refresh(); ticketsUi.load(); agents.load().then(render);
 }
 async function submitAuth(event) {
   event.preventDefault();
@@ -188,14 +189,14 @@ function deviceCard(device) {
   const forget = `<div class="details-actions"><button class="secondary-button" type="button" data-edit-inventory="${escapeHtml(device.id)}" data-host="${escapeHtml(metrics.hostName)}">${t('inventory.edit')}</button>${device.local ? '' : maintenanceUi.button(device.id, metrics.hostName)}${!device.local && !device.online ? `<button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">${t('device.forget')}</button>` : ''}</div>`;
   return `<article class="device-card ${device.online || inMaintenance ? '' : 'offline'}">
     <div class="device-card-head" role="button" tabindex="0" data-device="${escapeHtml(device.id)}" aria-expanded="${isExpanded}">
-      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}${inventory.headTags(device.id)}${device.local || !device.online ? '' : maintenanceUi.headTag(device.id)}${phone ? ` <span class="local-tag phone-tag">${t('device.phone')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
+      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}${inventory.headTags(device.id)}${device.local || !device.online ? '' : maintenanceUi.headTag(device.id)}${agents.headTag(device.id)}${phone ? ` <span class="local-tag phone-tag">${t('device.phone')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
       ${status}
     </div>
     <div class="metrics">${phone
       ? (metrics.batteryPercent == null ? textMetric(t('device.battery'), '—') : percentBar(`${t('device.battery')}${metrics.batteryCharging ? ` · ${t('device.charging')}` : ''}`, metrics.batteryPercent, '#2e8b57'))
       : percentBar(t('device.cpu'), metrics.cpuPercent, '#438be0')}${percentBar(t('device.ram'), metrics.ramPercent, '#7b68c9')}${percentBar(phone ? t('device.storageShort') : t('device.disk'), disk.percent, '#e4a33b')}</div>
     <div class="volume-summary">${escapeHtml(t('device.volumes', { count: metrics.disks.length, free: bytes(disk.totalBytes - disk.usedBytes), mount: disk.mountPoint || disk.name }))}</div>
-    ${isExpanded ? `<div class="device-details"><div class="details-title">${t('device.recentActivity')}</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">${t('device.storage')}</div>${drives}<div class="details-title" style="margin-top:16px">${t('device.network')}</div><div class="network-details">${network}</div>${inventory.detailsHtml(device.id, incidentsUi.statsFor(device.id))}${maintenanceUi.detailsHtml(device.id)}${ticketsUi.deviceHtml(device.id, metrics.hostName)}${forget}</div>` : ''}
+    ${isExpanded ? `<div class="device-details"><div class="details-title">${t('device.recentActivity')}</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">${t('device.storage')}</div>${drives}<div class="details-title" style="margin-top:16px">${t('device.network')}</div><div class="network-details">${network}</div>${agents.detailsHtml(device.id)}${inventory.detailsHtml(device.id, incidentsUi.statsFor(device.id))}${maintenanceUi.detailsHtml(device.id)}${ticketsUi.deviceHtml(device.id, metrics.hostName)}${forget}</div>` : ''}
   </article>`;
 }
 function alerts() {
@@ -234,6 +235,9 @@ function visibleDevices(devices = allDevices()) {
 }
 function render() {
   if (!auth.authenticated) return;
+  const latestAgents = agents.evaluate(allDevices());
+  const notice = agents.noticeText(latestAgents);
+  $('#agentNotice').textContent = notice; $('#agentNotice').hidden = !notice;
   const devices = allDevices(), online = devices.filter((device) => device.online).length, issueCount = alerts().length;
   $('#total').textContent = devices.length; $('#online').textContent = online; $('#offline').textContent = issueCount;
   $('#menuDeviceCount').textContent = devices.length; $('#menuAlertCount').textContent = issueCount;
@@ -319,7 +323,7 @@ async function refreshPerformance() {
     $('#apiRateWindow').textContent = t('perf.rateWindow', { seconds: server.windowSeconds });
     $('#apiErrors').textContent = `${number(server.errorRatePercent, 2)} %`;
     $('#apiErrorCounts').textContent = `4xx ${server.http4xx} · 5xx ${server.http5xx}`;
-    $('#performanceRows').innerHTML = devices.length ? devices.map((item) => `<tr><td><b>${escapeHtml(item.hostName)}</b><small class="table-sub">${escapeHtml(item.deviceId)}</small></td><td>${escapeHtml(item.appVersion)}</td><td>${percentPair(item.cpuP95, item.cpuP99)}</td><td>${percentPair(item.ramP95, item.ramP99)}</td><td>${percentPair(item.diskP95, item.diskP99)}</td><td>${item.ingestMsP95} / ${item.ingestMsP99} ms</td><td>${item.sampleCount}</td></tr>`).join('') : `<tr><td colspan="7" class="table-empty">${t('perf.noSamples')}</td></tr>`;
+    $('#performanceRows').innerHTML = devices.length ? devices.map((item) => `<tr><td><b>${escapeHtml(item.hostName)}</b><small class="table-sub">${escapeHtml(item.deviceId)}</small></td><td>${escapeHtml(item.appVersion || '—')}</td><td>${percentPair(item.cpuP95, item.cpuP99)}</td><td>${percentPair(item.ramP95, item.ramP99)}</td><td>${percentPair(item.diskP95, item.diskP99)}</td><td>${item.ingestMsP95} / ${item.ingestMsP99} ms</td><td>${item.sampleCount}</td></tr>`).join('') : `<tr><td colspan="7" class="table-empty">${t('perf.noSamples')}</td></tr>`;
     $('#aggregateRows').innerHTML = history.length ? history.map((item) => `<tr><td>${escapeHtml(localDate(item.bucketStart))}</td><td>${escapeHtml(item.hostName)}</td><td>${percentPair(item.cpuP95, item.cpuP99)}</td><td>${percentPair(item.ramP95, item.ramP99)}</td><td>${percentPair(item.diskP95, item.diskP99)}</td><td>${item.sampleCount}</td></tr>`).join('') : `<tr><td colspan="6" class="table-empty">${t('perf.aggregatesSoon')}</td></tr>`;
     $('#serverAggregateRows').innerHTML = serverHistory.length ? serverHistory.map((item) => `<tr><td>${escapeHtml(localDate(item.bucketStart))}</td><td><code>${escapeHtml(item.route)}</code></td><td>${item.requestCount}</td><td>${item.http4xx} / ${item.http5xx}</td><td>${number(item.errorRatePercent, 2)} %</td><td>${item.latencyP95Ms} / ${item.latencyP99Ms} ms</td></tr>`).join('') : `<tr><td colspan="6" class="table-empty">${t('perf.aggregatesSoon')}</td></tr>`;
     $('#recentRequestRows').innerHTML = recentRequests.length ? recentRequests.map((item) => `<tr><td>${escapeHtml(localDate(item.timestamp))}</td><td><code>${escapeHtml(item.route)}</code></td><td><span class="event-pill ${item.status >= 400 ? 'event-danger' : ''}">${item.status}</span></td><td>${item.latencyMs} ms</td><td><code>${escapeHtml(item.traceId)}</code></td></tr>`).join('') : `<tr><td colspan="5" class="table-empty">${t('perf.noRequests')}</td></tr>`;
@@ -333,6 +337,7 @@ const maintenanceUi = setupMaintenance({ call, $, escapeHtml, toast, onChange: (
 const ticketsUi = setupTickets({ call, $, escapeHtml, inventory, toast, devices: () => allDevices().map((device) => ({ id: device.id, name: device.metrics.hostName })), onChange: () => { render(); incidentsUi.render(); } });
 const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory, ticketsFor: (recordId) => ticketsUi.forIncident(recordId) });
 const exporter = setupExport({ call, toast });
+const agents = setupAgents({ call, escapeHtml });
 let notificationSettings = null;
 const channelsUi = setupChannels({
   call,
@@ -365,17 +370,20 @@ async function testNotifications() {
 
 function exportDevices() {
   const header = [t('csv.name'), t('csv.deviceId'), t('csv.kind'), t('csv.system'), t('csv.status'), t('csv.lastReport'), t('csv.ip'), 'CPU %', 'RAM %', t('csv.diskPercent'), t('csv.batteryPercent'),
-    t('inventory.location'), t('inventory.owner'), t('inventory.number'), t('inventory.purchase'), t('inventory.warranty'), t('inventory.notes'), t('csv.incidents30'), t('csv.offline30')];
+    t('inventory.location'), t('inventory.owner'), t('inventory.number'), t('inventory.purchase'), t('inventory.warranty'), t('inventory.notes'), t('csv.incidents30'), t('csv.offline30'),
+    t('csv.agent'), t('csv.agentVersion'), t('csv.agentUpToDate')];
   const rows = visibleDevices().map((device) => {
     const { metrics } = device;
     const profile = inventory.profiles()[device.id] || {};
     const stats = incidentsUi.statsData(device.id);
+    const agent = agents.info(device.id);
     const phone = metrics.deviceKind === 'phone';
     const status = device.online ? t('device.online') : !device.local && maintenanceUi.isActive(device.id) ? t('maintenance.status') : t('device.offline');
     const ip = device.sourceIp || metrics.network.interfaces.find((entry) => /^\d{1,3}(\.\d{1,3}){3}$/.test(entry.ip))?.ip || '';
     return [metrics.hostName, device.id, t(phone ? 'csv.phone' : 'csv.computer'), metrics.osName, status, csvDate(device.lastSeen), ip,
       phone ? null : metrics.cpuPercent, metrics.ramPercent, diskMain(metrics).percent, metrics.batteryPercent ?? null,
-      profile.group, profile.owner, profile.inventoryNumber, profile.purchaseDate, profile.warrantyEnd, profile.notes, stats.count, Math.round(stats.downtime / 60)];
+      profile.group, profile.owner, profile.inventoryNumber, profile.purchaseDate, profile.warrantyEnd, profile.notes, stats.count, Math.round(stats.downtime / 60),
+      agent ? t(`agents.kind.${agent.kind}`) : '', agent?.version || '', agent ? t(agent.outdated ? 'csv.no' : 'csv.yes') : ''];
   });
   exporter.save('devices', header, rows, $('#exportDevices'));
 }
