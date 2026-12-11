@@ -49,6 +49,8 @@ Au premier lancement, Veille-Parc demande de créer le compte administrateur (no
 - Les connexions, échecs, déconnexions, verrouillages automatiques, changements de mot de passe et de double authentification apparaissent dans le journal.
 - **Mot de passe oublié :** ferme Veille-Parc, supprime `admin-account.json` du dossier de configuration, puis crée un nouveau compte. Les données de supervision sont conservées.
 
+**Apparence :** **Paramètres → Apparence** choisit le thème (Système, qui suit le mode clair ou sombre de l'ordinateur, Clair ou Sombre) et la couleur d'accent (vert, bleu, violet, orange, rose, bleu canard). Le choix est enregistré avec les préférences de la console et s'applique aussi à l'écran de connexion.
+
 Le dossier de configuration est `~/.config/fr.lycee.veilleparc/` sous Linux et `%APPDATA%\fr.lycee.veilleparc\` sous Windows.
 
 ## Fonctionnalités
