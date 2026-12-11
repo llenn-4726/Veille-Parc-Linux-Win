@@ -8,6 +8,8 @@
 
 *[English version](README.md)*
 
+Autres éditions : [Veille-Parc pour Windows](https://github.com/llenn-4726/Veille-Parc-Windows) (installateurs Windows et client Windows) et [Veille-Parc-Android](https://github.com/llenn-4726/Veille-Parc-Android) (application téléphone).
+
 Application de bureau multiplateforme pour la supervision du parc informatique du lycée. Elle utilise une fenêtre native Tauri 2, une interface JavaScript et un backend Rust. L'interface est en anglais par défaut ; le français se choisit sur l'écran de connexion ou dans **Paramètres**.
 
 ## Préparer l'environnement
