@@ -1,20 +1,22 @@
-# Client Veille-Parc pour Linux
+# Veille-Parc client for Linux
 
-L'agent lit les ressources du PC et envoie un rapport à l'application admin toutes les 5 secondes. Il ne collecte pas de fichiers, de processus ni de mots de passe. Il ne cherche pas d'autres appareils.
+*[Version française](README.fr.md)*
 
-## Configuration et lancement
+The agent reads the PC's resources and sends a report to the admin application every 5 seconds. It does not collect files, processes or passwords. It does not look for other devices.
 
-1. Sur l'ordinateur admin, lance Veille-Parc. Dans « Autres ordinateurs », copie le code d'association affiché. Clique sur la ligne de l'admin pour relever son adresse IP locale.
-2. Sur l'ordinateur Linux client, décompresse le ZIP.
-3. Lance `./veille-parc-client`. Le programme s'installe dans `~/.local/bin`, puis une fenêtre graphique demande l'adresse IPv4 de l'admin et le code d'association.
-4. Clique sur **Enregistrer et démarrer**. La fenêtre de configuration se ferme ; l'agent d'envoi démarre séparément en arrière-plan et transmet les mesures toutes les 5 secondes.
+## Setup and launch
 
-L'agent est ajouté au démarrage de session Linux (`~/.config/autostart/veille-parc-client.desktop`) : il reprend après redémarrage sans demander de reconfiguration. Pour modifier l'adresse ou le code, lance `~/.local/bin/veille-parc-client --configure`. Pour arrêter temporairement l'agent, termine « veille-parc-client » depuis le Moniteur système ; pour désactiver son démarrage automatique, supprime le fichier `.desktop` indiqué plus haut. Après 15 secondes sans rapport, le PC passe hors ligne dans le tableau de bord.
+1. On the admin computer, start Veille-Parc and sign in. In **Pair a client**, note the admin IP address and copy the pairing code.
+2. On the Linux client computer, unzip the ZIP file.
+3. Run `./veille-parc-client`. The program installs itself in `~/.local/bin`, then a window asks for the admin IPv4 address and the pairing code. The window is in French when the Linux session is in French, in English otherwise.
+4. Click **Save and start**. The setup window closes; the reporting agent starts separately in the background and sends measurements every 5 seconds.
 
-Un seul agent tourne par session : relancer le client alors qu'il est déjà actif ne crée pas de doublon. Une reconfiguration (`--configure`) est appliquée par l'agent en cours au rapport suivant, sans redémarrage. Le fichier `client.conf`, qui contient le code d'association, n'est lisible que par l'utilisateur.
+The agent is added to the Linux session startup (`~/.config/autostart/veille-parc-client.desktop`): it resumes after a reboot without asking for setup again. To change the address or the code, run `~/.local/bin/veille-parc-client --configure`. To stop the agent temporarily, end "veille-parc-client" in the System Monitor; to disable its automatic start, delete the `.desktop` file above. After 15 seconds without a report, the PC shows as offline in the dashboard.
 
-## Sécurité réseau
+Only one agent runs per session: starting the client again while it is running does not create a duplicate. A new configuration (`--configure`) is applied by the running agent at the next report, without a restart. The `client.conf` file, which contains the pairing code, is readable only by the user.
 
-Le serveur admin écoute sur le port TCP 38741 et exige le code d'association. Autorise ce port uniquement depuis le réseau local de confiance. Les rapports HTTP ne sont pas chiffrés : ne pas exposer ce port à Internet ou à un réseau public.
+## Network security
 
-Ce binaire est compilé pour Linux x86_64 et utilise GTK 3 pour son formulaire de configuration. Le code source et son manifeste Cargo sont dans `source/`.
+The admin server listens on TCP port 38741 and requires the pairing code. Allow this port only from the trusted local network. HTTP reports are not encrypted: do not expose this port to the Internet or to a public network.
+
+This binary is built for Linux x86_64 and uses GTK 3 for its setup form. The source code and its Cargo manifest are in `source/`.

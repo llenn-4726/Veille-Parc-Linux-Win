@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
+
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -216,6 +218,39 @@ struct RuntimeData {
     started_at: u64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Preferences {
+    /// "en" (default) or "fr": interface language and webhook messages.
+    language: String,
+    /// Console locks after this many idle minutes; 0 disables auto-lock.
+    auto_lock_minutes: u64,
+}
+
+impl Default for Preferences {
+    fn default() -> Self { Self { language: "en".into(), auto_lock_minutes: 15 } }
+}
+
+const PREFERENCES_FILE: &str = "preferences.json";
+
+fn load_preferences(config_dir: &Path) -> Preferences {
+    let mut prefs: Preferences = fs::read_to_string(config_dir.join(PREFERENCES_FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    if prefs.language != "fr" { prefs.language = "en".into(); }
+    prefs
+}
+
+/// Picks the English or French version of a message according to the saved language.
+fn tr(lang: &str, en: String, fr: String) -> String { if lang == "fr" { fr } else { en } }
+
+fn metric_label(lang: &str, metric: &str) -> String {
+    let (en, fr) = match metric {
+        "cpu" => ("CPU", "CPU"), "ram" => ("RAM", "RAM"), "disk" => ("Disk", "Disque"),
+        "receiverLatency" => ("HTTP receiver P95", "Récepteur HTTP P95"), "httpErrors" => ("HTTP errors", "Erreurs HTTP"),
+        other => (other, other),
+    };
+    tr(lang, en.into(), fr.into())
+}
+
 #[derive(Clone)]
 struct AdminState {
     token: String,
@@ -223,6 +258,31 @@ struct AdminState {
     data: Arc<Mutex<RuntimeData>>,
     config_dir: PathBuf,
     clients_dirty: Arc<AtomicBool>,
+    prefs: Arc<Mutex<Preferences>>,
+    auth: Arc<Mutex<account::AuthState>>,
+}
+
+impl AdminState {
+    fn lang(&self) -> String { self.prefs.lock().map(|prefs| prefs.language.clone()).unwrap_or_else(|_| "en".into()) }
+}
+
+/// Every console command except sign-in and language selection requires an open admin session.
+/// The session expires after the configured idle time; activity is reported by `touch_session`.
+fn require_auth(state: &AdminState) -> Result<(), String> {
+    let auto_lock = state.prefs.lock().map(|prefs| prefs.auto_lock_minutes).unwrap_or(15);
+    let mut auth = state.auth.lock().map_err(|_| "auth.required".to_string())?;
+    let now = now_secs();
+    let expired = match &auth.session {
+        None => return Err("auth.required".into()),
+        Some(session) => auto_lock > 0 && now.saturating_sub(session.last_activity) > auto_lock * 60,
+    };
+    if expired {
+        let username = auth.session.take().map(|session| session.username).unwrap_or_default();
+        drop(auth);
+        if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "admin_auto_locked", "", &username, "", "detail.autoLocked", now); }
+        return Err("auth.required".into());
+    }
+    Ok(())
 }
 
 fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
@@ -256,7 +316,7 @@ fn collect_metrics() -> LocalMetrics {
     let connected = default_net::get_default_interface().map(|interface| interface.is_up() && interface.gateway.is_some()).unwrap_or(false);
     LocalMetrics {
         host_name: System::host_name().unwrap_or_else(|| "Mon ordinateur".into()),
-        os_name: System::long_os_version().or_else(System::name).unwrap_or_else(|| "Système inconnu".into()),
+        os_name: System::long_os_version().or_else(System::name).unwrap_or_else(|| "Unknown system".into()),
         cpu_percent, cpu_count: system.cpus().len(), ram_total_bytes, ram_used_bytes,
         ram_percent: percent(ram_used_bytes, ram_total_bytes), uptime_seconds: System::uptime(), disks,
         network: NetworkInfo { connected, interfaces },
@@ -444,24 +504,24 @@ fn append_sample_to_bucket(data: &mut RuntimeData, sample: PerformanceSample) {
 }
 
 fn write_notification_settings(config_dir: &Path, settings: &NotificationSettings) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(settings).map_err(|_| "Impossible d'enregistrer les réglages.".to_string())?;
-    write_private(&config_dir.join("notifications.json"), &bytes).map_err(|_| "Impossible d'enregistrer les réglages.".to_string())
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|_| "error.settingsSave".to_string())?;
+    write_private(&config_dir.join("notifications.json"), &bytes).map_err(|_| "error.settingsSave".to_string())
 }
 
 fn validate_webhook(value: &str) -> Result<(), String> {
     if value.trim().is_empty() { return Ok(()); }
-    let url = reqwest::Url::parse(value).map_err(|_| "Le webhook doit être une URL HTTPS valide.".to_string())?;
-    if url.scheme() != "https" || url.host_str().is_none() { return Err("Le webhook doit utiliser HTTPS.".into()); }
-    if value.len() > 2_000 { return Err("L'adresse du webhook est trop longue.".into()); }
+    let url = reqwest::Url::parse(value).map_err(|_| "error.webhookInvalid".to_string())?;
+    if url.scheme() != "https" || url.host_str().is_none() { return Err("error.webhookHttps".into()); }
+    if value.len() > 2_000 { return Err("error.webhookTooLong".into()); }
     Ok(())
 }
 
 fn post_webhook(url: &str, message: &str) -> Result<(), String> {
     if url.trim().is_empty() { return Ok(()); }
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(8)).build().map_err(|_| "Client webhook indisponible.".to_string())?;
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(8)).build().map_err(|_| "error.webhookSend".to_string())?;
     let body = if url.contains("discord.com/api/webhooks") || url.contains("discordapp.com/api/webhooks") { json!({"content": message}) } else { json!({"text": message}) };
-    let response = client.post(url).json(&body).send().map_err(|_| "Envoi du webhook impossible ; vérifie l'URL et le réseau.".to_string())?;
-    if response.status().is_success() { Ok(()) } else { Err(format!("Le webhook a répondu avec le code HTTP {}.", response.status().as_u16())) }
+    let response = client.post(url).json(&body).send().map_err(|_| "error.webhookSend".to_string())?;
+    if response.status().is_success() { Ok(()) } else { Err(format!("error.webhookStatus|{}", response.status().as_u16())) }
 }
 
 fn notify(state: &AdminState, kind: &str, key: &str, message: String, force: bool) {
@@ -484,7 +544,7 @@ fn notify(state: &AdminState, kind: &str, key: &str, message: String, force: boo
     thread::spawn(move || {
         let result = post_webhook(&target, &message);
         let mut data = match data_arc.lock() { Ok(data) => data, Err(_) => return };
-        let (event_type, detail) = if result.is_ok() { ("notification_sent", "Notification webhook envoyée") } else { ("notification_failed", "Échec d'envoi du webhook") };
+        let (event_type, detail) = if result.is_ok() { ("notification_sent", "detail.notificationSent") } else { ("notification_failed", "detail.notificationFailed") };
         push_audit(&config_dir, &mut data, event_type, "", "", "", detail, now_secs());
         if let Err(error) = result { eprintln!("{error}"); }
     });
@@ -492,7 +552,8 @@ fn notify(state: &AdminState, kind: &str, key: &str, message: String, force: boo
 
 fn add_incident_event(state: &AdminState, event_type: &str, incident: &ActiveIncident, timestamp: u64) {
     let Ok(mut data) = state.data.lock() else { return; };
-    let details = format!("{} : {} {} (seuil {} {})", incident.metric, incident.value, incident.unit, incident.threshold, incident.unit);
+    // Language-neutral details, formatted by the interface in the chosen language.
+    let details = format!("metric={};value={};threshold={};unit={}", incident.metric, incident.value, incident.threshold, incident.unit);
     push_audit(&state.config_dir, &mut data, event_type, &incident.device_id, &incident.host_name, "", &details, timestamp);
 }
 
@@ -511,11 +572,17 @@ fn update_performance_incident(state: &AdminState, key: String, device_id: &str,
     };
     if started {
         add_incident_event(state, "performance_alert", &incident, timestamp);
-        notify(state, "performance", &key, format!("🔴 Veille-Parc · {} — {} au P95 : {} {} (seuil {} {}) pendant {} min.", host_name, metric, value, unit, threshold, unit, sustain_minutes), false);
+        let lang = state.lang(); let label = metric_label(&lang, metric);
+        notify(state, "performance", &key, tr(&lang,
+            format!("🔴 Veille-Parc · {host_name} — {label} at P95: {value} {unit} (threshold {threshold} {unit}) for {sustain_minutes} min."),
+            format!("🔴 Veille-Parc · {host_name} — {label} au P95 : {value} {unit} (seuil {threshold} {unit}) pendant {sustain_minutes} min.")), false);
     } else if resolved {
         add_incident_event(state, "performance_resolved", &incident, timestamp);
         let duration = timestamp.saturating_sub(incident.started_at);
-        notify(state, "performance", &key, format!("🟢 Veille-Parc · Incident résolu sur {} — {} est revenu à {} {} après {} min.", host_name, metric, value, unit, duration / 60), true);
+        let lang = state.lang(); let label = metric_label(&lang, metric); let minutes = duration / 60;
+        notify(state, "performance", &key, tr(&lang,
+            format!("🟢 Veille-Parc · Incident resolved on {host_name} — {label} is back to {value} {unit} after {minutes} min."),
+            format!("🟢 Veille-Parc · Incident résolu sur {host_name} — {label} est revenu à {value} {unit} après {minutes} min.")), true);
     }
 }
 
@@ -531,9 +598,9 @@ fn evaluate_performance(state: &AdminState, device_id: &str, host_name: &str, ti
         let ram = samples.iter().map(|item| item.ram_percent).collect::<Vec<_>>();
         let disk = samples.iter().map(|item| item.disk_percent).collect::<Vec<_>>();
         let values = vec![
-            ("CPU", quantile(&cpu, 95).unwrap_or(0) as f64, settings.cpu_threshold as f64),
-            ("RAM", quantile(&ram, 95).unwrap_or(0) as f64, settings.ram_threshold as f64),
-            ("Disque", quantile(&disk, 95).unwrap_or(0) as f64, settings.disk_threshold as f64),
+            ("cpu", quantile(&cpu, 95).unwrap_or(0) as f64, settings.cpu_threshold as f64),
+            ("ram", quantile(&ram, 95).unwrap_or(0) as f64, settings.ram_threshold as f64),
+            ("disk", quantile(&disk, 95).unwrap_or(0) as f64, settings.disk_threshold as f64),
         ];
         (settings, values)
     };
@@ -558,9 +625,9 @@ fn evaluate_receiver_performance(state: &AdminState, timestamp: u64) {
         let latency = quantile(&latency_requests.iter().map(|item| item.latency_ms).collect::<Vec<_>>(), 95).unwrap_or(0);
         (settings, latency, error_rate)
     };
-    update_performance_incident(state, "performance:receiver:latency".into(), "", "Veille-Parc", "Récepteur HTTP P95", latency_p95 as f64, settings.api_latency_threshold_ms as f64, "ms", settings.sustain_minutes, timestamp);
+    update_performance_incident(state, "performance:receiver:latency".into(), "", "Veille-Parc", "receiverLatency", latency_p95 as f64, settings.api_latency_threshold_ms as f64, "ms", settings.sustain_minutes, timestamp);
     if let Some(error_rate) = error_rate {
-        update_performance_incident(state, "performance:receiver:errors".into(), "", "Veille-Parc", "Erreurs HTTP", error_rate, settings.error_rate_threshold_percent, "%", settings.error_rate_sustain_minutes, timestamp);
+        update_performance_incident(state, "performance:receiver:errors".into(), "", "Veille-Parc", "httpErrors", error_rate, settings.error_rate_threshold_percent, "%", settings.error_rate_sustain_minutes, timestamp);
     }
 }
 
@@ -577,8 +644,9 @@ fn maintenance(state: &AdminState, now: u64) {
         }
     }
     for (id, host, ip) in disconnected {
-        if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "client_disconnected", &id, &host, &ip, "Aucun rapport reçu depuis plus de 15 secondes", now); }
-        notify(state, "offline", &format!("offline:{id}"), format!("⚠️ Veille-Parc · {} est hors ligne : aucun rapport reçu depuis plus de 15 secondes.", host), false);
+        if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "client_disconnected", &id, &host, &ip, "detail.offlineTimeout", now); }
+        let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host} is offline: no report received for more than 15 seconds."), format!("⚠️ Veille-Parc · {host} est hors ligne : aucun rapport reçu depuis plus de 15 secondes."));
+        notify(state, "offline", &format!("offline:{id}"), message, false);
     }
 
     let mut completed = Vec::new();
@@ -617,18 +685,22 @@ fn maintenance(state: &AdminState, now: u64) {
 // Les commandes synchrones s'exécutent sur le thread principal et figent la fenêtre :
 // la collecte système et les webhooks passent donc sur un thread bloquant dédié.
 #[tauri::command]
-async fn get_local_metrics() -> Result<LocalMetrics, String> {
-    tauri::async_runtime::spawn_blocking(collect_metrics).await.map_err(|_| "Lecture des mesures interrompue.".to_string())
+async fn get_local_metrics(state: tauri::State<'_, AdminState>) -> Result<LocalMetrics, String> {
+    require_auth(&state)?;
+    tauri::async_runtime::spawn_blocking(collect_metrics).await.map_err(|_| "error.metricsUnavailable".to_string())
 }
 
 #[tauri::command]
-fn get_clients(state: tauri::State<'_, AdminState>) -> Vec<ClientSnapshot> {
+fn get_clients(state: tauri::State<'_, AdminState>) -> Result<Vec<ClientSnapshot>, String> {
+    require_auth(&state)?;
+    Ok({
     let mut list: Vec<ClientSnapshot> = state.clients.lock().map(|clients| clients.iter().map(|(id, client)| ClientSnapshot {
         device_id: id.clone(), metrics: client.metrics.clone(), last_seen: client.last_seen, online: client.online, source_ip: client.source_ip.clone(),
     }).collect()).unwrap_or_default();
     // Ordre stable (l'ordre d'un HashMap change au gré des insertions et faisait sauter les cartes).
     list.sort_by(|a, b| a.metrics.host_name.to_lowercase().cmp(&b.metrics.host_name.to_lowercase()).then_with(|| a.device_id.cmp(&b.device_id)));
     list
+    })
 }
 
 #[derive(Serialize)]
@@ -647,52 +719,190 @@ fn device_history(data: &RuntimeData, device_id: &str, since: u64) -> Vec<Histor
 }
 
 #[tauri::command]
-fn get_device_history(state: tauri::State<'_, AdminState>, device_id: String, minutes: Option<u64>) -> Vec<HistoryPoint> {
+fn get_device_history(state: tauri::State<'_, AdminState>, device_id: String, minutes: Option<u64>) -> Result<Vec<HistoryPoint>, String> {
+    require_auth(&state)?;
+    Ok({
     let since = now_secs().saturating_sub(minutes.unwrap_or(30).clamp(1, 24 * 60) * 60);
     state.data.lock().map(|data| device_history(&data, &device_id, since)).unwrap_or_default()
+    })
 }
 
 #[tauri::command]
 fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Result<(), String> {
-    let removed = state.clients.lock().map_err(|_| "Liste des clients indisponible.".to_string())?.remove(&device_id);
-    let Some(client) = removed else { return Err("Ce poste n'est plus dans la liste.".into()); };
+    require_auth(&state)?;
+    let removed = state.clients.lock().map_err(|_| "error.clientGone".to_string())?.remove(&device_id);
+    let Some(client) = removed else { return Err("error.clientGone".into()); };
     state.clients_dirty.store(true, Ordering::SeqCst);
     save_clients_if_dirty(&state);
     if let Ok(mut data) = state.data.lock() {
         data.incidents.retain(|_, incident| incident.device_id != device_id);
         data.buckets.remove(&device_id);
-        push_audit(&state.config_dir, &mut data, "client_forgotten", &device_id, &client.metrics.host_name, &client.source_ip, "Poste retiré de la liste par l'administrateur", now_secs());
+        push_audit(&state.config_dir, &mut data, "client_forgotten", &device_id, &client.metrics.host_name, &client.source_ip, "detail.forgotten", now_secs());
     }
     Ok(())
 }
 
 #[tauri::command]
-fn get_pairing_token(state: tauri::State<'_, AdminState>) -> String { state.token.clone() }
+fn get_pairing_token(state: tauri::State<'_, AdminState>) -> Result<String, String> {
+    require_auth(&state)?;
+    Ok(state.token.clone())
+}
 
+// ---------- Admin account and preferences ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthStatus { account_exists: bool, authenticated: bool, username: Option<String>, language: String, auto_lock_minutes: u64, lockout_seconds: u64 }
+
+fn audit(state: &AdminState, event_type: &str, username: &str, details: &str) {
+    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, event_type, "", username, "", details, now_secs()); }
+}
+
+/// Available before sign-in: tells the interface which screen to show and in which language.
 #[tauri::command]
-fn get_audit_events(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Vec<AuditEvent> {
-    state.data.lock().map(|data| data.audit.iter().rev().take(limit.unwrap_or(200).min(1000)).cloned().collect()).unwrap_or_default()
+fn get_auth_status(state: tauri::State<'_, AdminState>) -> AuthStatus {
+    let authenticated = require_auth(&state).is_ok();
+    let prefs = state.prefs.lock().map(|prefs| prefs.clone()).unwrap_or_default();
+    let auth = state.auth.lock();
+    let username = if authenticated { auth.as_ref().ok().and_then(|auth| auth.session.as_ref().map(|session| session.username.clone())) } else { None };
+    let lockout_seconds = auth.map(|auth| auth.lockout_remaining(now_secs())).unwrap_or(0);
+    AuthStatus { account_exists: account::load_account(&state.config_dir).is_some(), authenticated, username, language: prefs.language, auto_lock_minutes: prefs.auto_lock_minutes, lockout_seconds }
 }
 
 #[tauri::command]
-fn get_performance_history(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Vec<PerformanceAggregate> {
-    state.data.lock().map(|data| data.aggregates.iter().rev().take(limit.unwrap_or(200).min(1000)).cloned().collect()).unwrap_or_default()
+async fn create_admin_account(state: tauri::State<'_, AdminState>, username: String, password: String) -> Result<(), String> {
+    let username = username.trim().to_owned();
+    account::validate_username(&username)?;
+    account::validate_password(&password)?;
+    if account::load_account(&state.config_dir).is_some() { return Err("error.accountExists".into()); }
+    let hash = tauri::async_runtime::spawn_blocking(move || account::hash_password(&password)).await.map_err(|_| "error.accountSave".to_string())??;
+    let record = account::AdminAccount { username: username.clone(), password_hash: hash, created_at: now_secs() };
+    account::save_account(&state.config_dir, &record, write_private)?;
+    state.auth.lock().map_err(|_| "error.accountSave".to_string())?.record_success(&username, now_secs());
+    audit(&state, "admin_account_created", &username, "detail.accountCreated");
+    Ok(())
 }
 
 #[tauri::command]
-fn get_server_performance_history(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Vec<ServerAggregate> {
-    state.data.lock().map(|data| data.server_aggregates.iter().rev().take(limit.unwrap_or(200).min(1000)).cloned().collect()).unwrap_or_default()
-}
-
-#[tauri::command]
-fn get_recent_requests(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Vec<RequestMetric> {
-    state.data.lock().map(|data| data.requests.iter().rev().take(limit.unwrap_or(100).min(500)).cloned().collect()).unwrap_or_default()
-}
-
-#[tauri::command]
-fn get_performance_overview(state: tauri::State<'_, AdminState>) -> (Vec<DevicePerformance>, ServerPerformance) {
+async fn login(state: tauri::State<'_, AdminState>, username: String, password: String) -> Result<(), String> {
     let now = now_secs();
-    let Ok(data) = state.data.lock() else { return (Vec::new(), ServerPerformance { window_seconds: 300, requests_per_second: 0.0, error_rate_percent: 0.0, http_4xx: 0, http_5xx: 0, latency_p95_ms: 0, latency_p99_ms: 0 }); };
+    let remaining = state.auth.lock().map(|auth| auth.lockout_remaining(now)).unwrap_or(0);
+    if remaining > 0 { return Err(format!("error.lockedOut|{remaining}")); }
+    let Some(record) = account::load_account(&state.config_dir) else { return Err("error.noAccount".into()); };
+    let username = username.trim().to_owned();
+    let hash = record.password_hash.clone();
+    // The password is always checked, even for a wrong username, so timing reveals nothing.
+    let password_ok = tauri::async_runtime::spawn_blocking(move || account::verify_password(&password, &hash)).await.unwrap_or(false);
+    let ok = password_ok && username == record.username;
+    let mut auth = state.auth.lock().map_err(|_| "error.loginFailed".to_string())?;
+    if ok {
+        auth.record_success(&record.username, now_secs());
+        drop(auth);
+        audit(&state, "admin_login", &record.username, "detail.adminLogin");
+        Ok(())
+    } else {
+        auth.record_failure(now_secs());
+        let remaining = auth.lockout_remaining(now_secs());
+        drop(auth);
+        audit(&state, "admin_login_failed", &username.chars().take(32).collect::<String>(), "detail.adminLoginFailed");
+        Err(if remaining > 0 { format!("error.lockedOut|{remaining}") } else { "error.invalidCredentials".into() })
+    }
+}
+
+#[tauri::command]
+fn logout(state: tauri::State<'_, AdminState>) {
+    let session = state.auth.lock().ok().and_then(|mut auth| auth.session.take());
+    if let Some(session) = session { audit(&state, "admin_logout", &session.username, "detail.adminLogout"); }
+}
+
+/// Called by the interface on keyboard/mouse activity (throttled) to postpone auto-lock.
+#[tauri::command]
+fn touch_session(state: tauri::State<'_, AdminState>) -> Result<(), String> {
+    require_auth(&state)?;
+    if let Ok(mut auth) = state.auth.lock() { if let Some(session) = auth.session.as_mut() { session.last_activity = now_secs(); } }
+    Ok(())
+}
+
+#[tauri::command]
+async fn change_password(state: tauri::State<'_, AdminState>, current_password: String, new_password: String) -> Result<(), String> {
+    require_auth(&state)?;
+    account::validate_password(&new_password)?;
+    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
+    let hash = record.password_hash.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if !account::verify_password(&current_password, &hash) { return Err("error.wrongPassword".to_string()); }
+        account::hash_password(&new_password)
+    }).await.map_err(|_| "error.accountSave".to_string())?;
+    match result {
+        Ok(new_hash) => {
+            record.password_hash = new_hash;
+            account::save_account(&state.config_dir, &record, write_private)?;
+            audit(&state, "admin_password_changed", &record.username, "detail.passwordChanged");
+            Ok(())
+        }
+        Err(error) => { audit(&state, "admin_login_failed", &record.username, "detail.passwordChangeRejected"); Err(error) }
+    }
+}
+
+fn save_preferences(state: &AdminState, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
+    let mut prefs = state.prefs.lock().map_err(|_| "error.settingsSave".to_string())?;
+    update(&mut prefs);
+    let bytes = serde_json::to_vec_pretty(&*prefs).map_err(|_| "error.settingsSave".to_string())?;
+    write_private(&state.config_dir.join(PREFERENCES_FILE), &bytes).map_err(|_| "error.settingsSave".to_string())
+}
+
+/// Language can be changed from the sign-in screen, so it does not require a session.
+#[tauri::command]
+fn set_language(state: tauri::State<'_, AdminState>, language: String) -> Result<(), String> {
+    let language = if language == "fr" { "fr" } else { "en" };
+    save_preferences(&state, |prefs| prefs.language = language.into())
+}
+
+#[tauri::command]
+fn set_auto_lock(state: tauri::State<'_, AdminState>, minutes: u64) -> Result<(), String> {
+    require_auth(&state)?;
+    if minutes > 240 { return Err("error.autoLockRange".into()); }
+    save_preferences(&state, |prefs| prefs.auto_lock_minutes = minutes)
+}
+
+#[tauri::command]
+fn get_audit_events(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Result<Vec<AuditEvent>, String> {
+    require_auth(&state)?;
+    Ok({
+    state.data.lock().map(|data| data.audit.iter().rev().take(limit.unwrap_or(200).min(1000)).cloned().collect()).unwrap_or_default()
+    })
+}
+
+#[tauri::command]
+fn get_performance_history(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Result<Vec<PerformanceAggregate>, String> {
+    require_auth(&state)?;
+    Ok({
+    state.data.lock().map(|data| data.aggregates.iter().rev().take(limit.unwrap_or(200).min(1000)).cloned().collect()).unwrap_or_default()
+    })
+}
+
+#[tauri::command]
+fn get_server_performance_history(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Result<Vec<ServerAggregate>, String> {
+    require_auth(&state)?;
+    Ok({
+    state.data.lock().map(|data| data.server_aggregates.iter().rev().take(limit.unwrap_or(200).min(1000)).cloned().collect()).unwrap_or_default()
+    })
+}
+
+#[tauri::command]
+fn get_recent_requests(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Result<Vec<RequestMetric>, String> {
+    require_auth(&state)?;
+    Ok({
+    state.data.lock().map(|data| data.requests.iter().rev().take(limit.unwrap_or(100).min(500)).cloned().collect()).unwrap_or_default()
+    })
+}
+
+#[tauri::command]
+fn get_performance_overview(state: tauri::State<'_, AdminState>) -> Result<(Vec<DevicePerformance>, ServerPerformance), String> {
+    require_auth(&state)?;
+    Ok({
+    let now = now_secs();
+    let Ok(data) = state.data.lock() else { return Ok((Vec::new(), ServerPerformance { window_seconds: 300, requests_per_second: 0.0, error_rate_percent: 0.0, http_4xx: 0, http_5xx: 0, latency_p95_ms: 0, latency_p99_ms: 0 })); };
     let mut groups: HashMap<String, Vec<&PerformanceSample>> = HashMap::new();
     for sample in data.samples.iter().filter(|sample| sample.timestamp.saturating_add(300) >= now) { groups.entry(sample.device_id.clone()).or_default().push(sample); }
     let devices = groups.into_iter().filter_map(|(id, samples)| {
@@ -718,45 +928,56 @@ fn get_performance_overview(state: tauri::State<'_, AdminState>) -> (Vec<DeviceP
         latency_p99_ms: quantile(&requests.iter().map(|x|x.latency_ms).collect::<Vec<_>>(),99).unwrap_or(0),
     };
     (devices, server)
+    })
 }
 
 #[tauri::command]
-fn get_active_incidents(state: tauri::State<'_, AdminState>) -> Vec<ActiveIncident> {
+fn get_active_incidents(state: tauri::State<'_, AdminState>) -> Result<Vec<ActiveIncident>, String> {
+    require_auth(&state)?;
+    Ok({
     state.data.lock().map(|data| data.incidents.values().cloned().collect()).unwrap_or_default()
+    })
 }
 
 #[tauri::command]
-fn get_notification_settings(state: tauri::State<'_, AdminState>) -> NotificationSettings {
+fn get_notification_settings(state: tauri::State<'_, AdminState>) -> Result<NotificationSettings, String> {
+    require_auth(&state)?;
+    Ok({
     state.data.lock().map(|data| data.settings.clone()).unwrap_or_default()
+    })
 }
 
 #[tauri::command]
 fn save_notification_settings(state: tauri::State<'_, AdminState>, settings: NotificationSettings) -> Result<(), String> {
+    require_auth(&state)?;
     validate_webhook(&settings.security_webhook)?; validate_webhook(&settings.offline_webhook)?; validate_webhook(&settings.performance_webhook)?;
-    if !(60..=3600).contains(&settings.cooldown_seconds) { return Err("Le délai anti-spam doit être compris entre 60 et 3 600 secondes.".into()); }
-    if !(1..=15).contains(&settings.sustain_minutes) { return Err("La durée de confirmation doit être comprise entre 1 et 15 minutes.".into()); }
-    if !(1..=15).contains(&settings.error_rate_sustain_minutes) { return Err("La durée de confirmation des erreurs doit être comprise entre 1 et 15 minutes.".into()); }
-    if !(1..=60_000).contains(&settings.api_latency_threshold_ms) { return Err("Le seuil de latence doit être compris entre 1 et 60 000 ms.".into()); }
-    if !settings.error_rate_threshold_percent.is_finite() || !(0.1..=100.0).contains(&settings.error_rate_threshold_percent) { return Err("Le seuil d'erreur HTTP doit être compris entre 0,1 et 100 %.".into()); }
-    if [settings.cpu_threshold, settings.ram_threshold, settings.disk_threshold].iter().any(|value| !(1..=100).contains(value)) { return Err("Les seuils doivent être compris entre 1 et 100 %.".into()); }
+    if !(60..=3600).contains(&settings.cooldown_seconds) { return Err("error.cooldownRange".into()); }
+    if !(1..=15).contains(&settings.sustain_minutes) { return Err("error.sustainRange".into()); }
+    if !(1..=15).contains(&settings.error_rate_sustain_minutes) { return Err("error.errorSustainRange".into()); }
+    if !(1..=60_000).contains(&settings.api_latency_threshold_ms) { return Err("error.latencyRange".into()); }
+    if !settings.error_rate_threshold_percent.is_finite() || !(0.1..=100.0).contains(&settings.error_rate_threshold_percent) { return Err("error.errorRateRange".into()); }
+    if [settings.cpu_threshold, settings.ram_threshold, settings.disk_threshold].iter().any(|value| !(1..=100).contains(value)) { return Err("error.thresholdRange".into()); }
     write_notification_settings(&state.config_dir, &settings)?;
     if let Ok(mut data) = state.data.lock() { data.settings = settings; }
     Ok(())
 }
 
 #[tauri::command]
-async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<String, String> {
-    let settings = state.data.lock().map_err(|_| "Réglages indisponibles.".to_string())?.settings.clone();
-    tauri::async_runtime::spawn_blocking(move || send_test_webhooks(&settings)).await.map_err(|_| "Test de notification interrompu.".to_string())?
+async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<usize, String> {
+    require_auth(&state)?;
+    let settings = state.data.lock().map_err(|_| "error.settingsUnavailable".to_string())?.settings.clone();
+    let lang = state.lang();
+    tauri::async_runtime::spawn_blocking(move || send_test_webhooks(&settings, &lang)).await.map_err(|_| "error.webhookSend".to_string())?
 }
 
-fn send_test_webhooks(settings: &NotificationSettings) -> Result<String, String> {
+fn send_test_webhooks(settings: &NotificationSettings, lang: &str) -> Result<usize, String> {
+    let message = |en: &str, fr: &str| tr(lang, format!("✅ Veille-Parc notification test · {en} channel is working."), format!("✅ Test de notification Veille-Parc · canal {fr} opérationnel."));
     let mut sent = 0;
-    if !settings.security_webhook.trim().is_empty() { post_webhook(&settings.security_webhook, "✅ Test de notification Veille-Parc · canal sécurité opérationnel.")?; sent += 1; }
-    if !settings.offline_webhook.trim().is_empty() { post_webhook(&settings.offline_webhook, "✅ Test de notification Veille-Parc · canal déconnexions opérationnel.")?; sent += 1; }
-    if !settings.performance_webhook.trim().is_empty() { post_webhook(&settings.performance_webhook, "✅ Test de notification Veille-Parc · canal performances opérationnel.")?; sent += 1; }
-    if sent == 0 { return Err("Configure au moins un webhook avant le test.".into()); }
-    Ok(format!("Test envoyé sur {sent} canal/canaux."))
+    if !settings.security_webhook.trim().is_empty() { post_webhook(&settings.security_webhook, &message("security", "sécurité"))?; sent += 1; }
+    if !settings.offline_webhook.trim().is_empty() { post_webhook(&settings.offline_webhook, &message("offline", "déconnexions"))?; sent += 1; }
+    if !settings.performance_webhook.trim().is_empty() { post_webhook(&settings.performance_webhook, &message("performance", "performances"))?; sent += 1; }
+    if sent == 0 { return Err("error.noWebhook".into()); }
+    Ok(sent)
 }
 
 fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
@@ -779,13 +1000,16 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
                 if now.saturating_sub(attempts.0) > 60 { *attempts = (now, 0); }
                 attempts.1 = attempts.1.saturating_add(1);
                 let count = attempts.1;
-                if count <= 10 { push_audit(&state.config_dir, &mut data, "pairing_auth_failed", "", "", &source_ip, "Code d'association invalide ou absent", now); }
+                if count <= 10 { push_audit(&state.config_dir, &mut data, "pairing_auth_failed", "", "", &source_ip, "detail.authFailed", now); }
                 if count == 5 {
-                    push_audit(&state.config_dir, &mut data, "pairing_auth_anomaly", "", "", &source_ip, "Cinq codes d'association refusés en moins d'une minute", now);
+                    push_audit(&state.config_dir, &mut data, "pairing_auth_anomaly", "", "", &source_ip, "detail.authAnomaly", now);
                     true
                 } else { false }
             } else { false };
-            if anomaly { notify(state, "security", &format!("auth:{source_ip}"), format!("🔐 Veille-Parc · 5 codes d'association refusés en moins d'une minute depuis {source_ip}."), false); }
+            if anomaly {
+                let message = tr(&state.lang(), format!("🔐 Veille-Parc · 5 pairing codes rejected in less than a minute from {source_ip}."), format!("🔐 Veille-Parc · 5 codes d'association refusés en moins d'une minute depuis {source_ip}."));
+                notify(state, "security", &format!("auth:{source_ip}"), message, false);
+            }
             tiny_http::Response::from_string("Unauthorized").with_status_code(401)
         } else if request.body_length().is_some_and(|length| length as u64 > MAX_REPORT_BYTES) {
             state_code = 413;
@@ -817,10 +1041,10 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
                     }
                     if let Ok(mut data) = state.data.lock() {
                         if let Some((old_ip, _)) = &missed_disconnect {
-                            push_audit(&state.config_dir, &mut data, "client_disconnected", &report_device_id, &host_name, old_ip, "Le client a dépassé le délai de 15 secondes hors ligne", now);
+                            push_audit(&state.config_dir, &mut data, "client_disconnected", &report_device_id, &host_name, old_ip, "detail.missedTimeout", now);
                         }
                         if should_log_connection {
-                            let detail = if was_reconnected { "Le client s'est reconnecté" } else { "Nouvelle session client" };
+                            let detail = if was_reconnected { "detail.reconnected" } else { "detail.newSession" };
                             push_audit(&state.config_dir, &mut data, "client_connected", &report_device_id, &host_name, &source_ip, detail, now);
                         }
                         let sample = PerformanceSample {
@@ -831,7 +1055,8 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
                         append_sample(&state.config_dir, &mut data, sample);
                     }
                     if missed_disconnect.is_some() {
-                        notify(state, "offline", &format!("offline:{report_device_id}"), format!("⚠️ Veille-Parc · {} a été hors ligne puis s'est reconnecté.", host_name), false);
+                        let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host_name} was offline and has reconnected."), format!("⚠️ Veille-Parc · {host_name} a été hors ligne puis s'est reconnecté."));
+                        notify(state, "offline", &format!("offline:{report_device_id}"), message, false);
                     }
                     evaluate_performance(state, &report_device_id, &host_name, now);
                     tiny_http::Response::from_string("ok")
@@ -906,7 +1131,8 @@ fn main() {
             let now = now_secs();
             let clients = Arc::new(Mutex::new(load_clients(&config_dir)));
             let data = Arc::new(Mutex::new(load_runtime(&config_dir, now)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)) });
+            let prefs = Arc::new(Mutex::new(load_preferences(&config_dir)));
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())) });
             start_receiver(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
@@ -914,7 +1140,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_local_metrics, get_clients, get_device_history, forget_client, get_pairing_token, get_audit_events,
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
-            get_notification_settings, save_notification_settings, send_test_notification
+            get_notification_settings, save_notification_settings, send_test_notification,
+            get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -960,6 +1187,8 @@ mod tests {
             data: Arc::new(Mutex::new(load_runtime(&dir, now_secs()))),
             config_dir: dir,
             clients_dirty: Arc::new(AtomicBool::new(false)),
+            prefs: Arc::new(Mutex::new(Preferences::default())),
+            auth: Arc::new(Mutex::new(account::AuthState::default())),
         })
     }
 
@@ -1043,6 +1272,31 @@ mod tests {
         assert!(points.len() <= HISTORY_MAX_POINTS);
         assert!(points.iter().any(|point| point.cpu_percent == 99), "un pic ne doit pas disparaître au sous-échantillonnage");
         assert!(device_history(&data, "autre", 0).is_empty());
+    }
+
+    #[test]
+    fn session_required_and_auto_lock() {
+        let state = test_state();
+        assert_eq!(require_auth(&state), Err("auth.required".to_string()));
+        state.auth.lock().unwrap().record_success("admin", now_secs());
+        assert!(require_auth(&state).is_ok());
+        // Idle longer than the 15-minute default: the session closes and the event is logged.
+        state.auth.lock().unwrap().session.as_mut().unwrap().last_activity = now_secs() - 16 * 60;
+        assert_eq!(require_auth(&state), Err("auth.required".to_string()));
+        assert!(state.auth.lock().unwrap().session.is_none());
+        assert!(state.data.lock().unwrap().audit.iter().any(|event| event.event_type == "admin_auto_locked"));
+        // Auto-lock disabled: idle sessions stay open.
+        state.prefs.lock().unwrap().auto_lock_minutes = 0;
+        state.auth.lock().unwrap().record_success("admin", now_secs() - 10 * 3600);
+        assert!(require_auth(&state).is_ok());
+    }
+
+    #[test]
+    fn notification_language_follows_preference() {
+        assert_eq!(metric_label("en", "disk"), "Disk");
+        assert_eq!(metric_label("fr", "disk"), "Disque");
+        assert_eq!(tr("fr", "a".into(), "b".into()), "b");
+        assert_eq!(tr("de", "a".into(), "b".into()), "a");
     }
 
     #[test]

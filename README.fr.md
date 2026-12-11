@@ -1,0 +1,64 @@
+# Veille-Parc
+
+<img width="500" height="460" alt="Logo éco-tech _ planète terminale et arbres" src="https://github.com/user-attachments/assets/65b1cfd4-4fcb-43ab-8677-51bfb1f73802" />
+
+*[English version](README.md)*
+
+Application de bureau multiplateforme pour la supervision du parc informatique du lycée. Elle utilise une fenêtre native Tauri 2, une interface JavaScript et un backend Rust. L'interface est en anglais par défaut ; le français se choisit sur l'écran de connexion ou dans **Paramètres**.
+
+## Préparer l'environnement
+
+Installer Node.js (npm inclus) et Rust (`rustup`). La compilation Tauri demande aussi les outils système de la plateforme :
+
+- **Windows :** Microsoft C++ Build Tools et le WebView2 Runtime.
+- **Linux :** les paquets de développement système de Tauri/WebKitGTK pour la distribution utilisée (par exemple `webkit2gtk-4.1`, `build-essential`, `curl`, `wget`, `file`, `libxdo-dev`, `libssl-dev`, `librsvg2-dev` et `libayatana-appindicator3-dev` sur Debian/Ubuntu récents).
+
+## Lancer en mode développement
+
+Depuis la racine du dépôt :
+
+```sh
+npm install
+npm run tauri dev
+```
+
+Relance `npm install` après chaque nouveau clone ou téléchargement du ZIP : le dossier `node_modules/` n'est pas dans le dépôt. Le premier lancement compile la partie Rust et prend quelques minutes.
+
+Pour produire un installateur ou un binaire pour le système courant :
+
+```sh
+npm run tauri build
+```
+
+Les artefacts sont créés dans `src-tauri/target/release/bundle`. Il faut construire séparément sur Windows et Linux pour obtenir un paquet natif adapté à chaque système.
+
+## Compte administrateur
+
+Au premier lancement, Veille-Parc demande de créer le compte administrateur (nom d'utilisateur et mot de passe d'au moins 8 caractères). La console, le code d'association et les réglages de notification restent verrouillés tant que tu n'es pas connecté.
+
+- Le mot de passe est enregistré sous forme d'empreinte Argon2id dans `admin-account.json`, lisible uniquement par ton utilisateur sous Linux.
+- Après 5 connexions ratées, les essais sont bloqués 30 secondes, puis deux fois plus longtemps à chaque nouvel échec (jusqu'à 15 minutes).
+- La console se verrouille seule après 15 minutes sans activité clavier ou souris. Le délai se change, ou se désactive avec 0, dans **Paramètres**. Le bouton **Verrouiller** de la barre latérale la verrouille tout de suite.
+- Les connexions, échecs, déconnexions, verrouillages automatiques et changements de mot de passe apparaissent dans le journal.
+- **Mot de passe oublié :** ferme Veille-Parc, supprime `admin-account.json` du dossier de configuration, puis crée un nouveau compte. Les données de supervision sont conservées.
+
+Le dossier de configuration est `~/.config/fr.lycee.veilleparc/` sous Linux et `%APPDATA%\fr.lycee.veilleparc\` sous Windows.
+
+## Fonctionnalités
+
+L'application lit le nom du PC, le système d'exploitation, l'occupation CPU/RAM, les volumes de disque (espace utilisé et restant), les adresses IP/masques/MAC des interfaces et le temps depuis le démarrage. Clique sur un PC pour développer ses détails : graphique CPU/RAM des 30 dernières minutes, stockage et réseau. La recherche accepte un nom de PC ou une adresse IP. Les postes déjà vus sont conservés dans `clients.json` et réapparaissent hors ligne au redémarrage de l'admin. Les informations locales sont actualisées toutes les quatre secondes.
+
+## Journal, performances et alertes
+
+- **Journal des sessions :** connexions et déconnexions des clients, IP source, refus du code d'association, connexions administrateur et échecs de notification. Cinq refus du code depuis la même IP en une minute créent une alerte de sécurité. Le journal conserve les événements pendant 90 jours et affiche les 10 000 plus récents.
+- **Performances :** chaque rapport Linux est associé à la route reçue, une version de l'application et un identifiant de trace. Veille-Parc affiche CPU, RAM, disque, latence P95/P99 de réception, débit et erreurs HTTP sur les cinq dernières minutes. Les mesures brutes sont consultables sur 24 heures ; les percentiles agrégés par tranche de 15 minutes restent 30 jours.
+- **Alertes de performance :** par défaut, le P95 CPU au-dessus de 85 %, RAM au-dessus de 90 % ou disque au-dessus de 95 %, ou la latence P95 du récepteur au-dessus de 800 ms pendant trois minutes ouvre un incident. Le taux d'erreur HTTP supérieur à 2 % pendant cinq minutes déclenche aussi une alerte. Les seuils et durées sont réglables dans **Notifications**. Le retour à la normale ferme l'incident et envoie un message de résolution si un webhook performance est configuré.
+- **Notifications :** trois webhooks HTTPS peuvent être configurés séparément pour les alertes de sécurité, les postes hors ligne et les performances. Les webhooks Discord et Slack compatibles sont pris en charge. Les messages sont envoyés dans la langue de l'interface. Le cooldown par événement est réglable ; les URL restent dans le dossier de configuration utilisateur, avec des permissions privées sous Linux. Les fournisseurs email, SMS et push ne sont pas inclus.
+
+## Ajouter un client Linux
+
+L'application admin écoute les rapports clients sur le port TCP `38741` et affiche un code d'association dans **Associer un client**. Le code est créé automatiquement au premier démarrage et conservé dans le dossier de configuration. Dans le pare-feu, n'autorise ce port que depuis le réseau local de confiance. Les rapports HTTP ne sont pas chiffrés : ne pas exposer ce port à Internet ou à un réseau public.
+
+Le client Linux se trouve dans `client-linux/` (voir [son README](client-linux/README.fr.md)). Il envoie CPU, RAM, volumes, état réseau, IP/masque/MAC et temps de démarrage toutes les cinq secondes. Il ne collecte pas de fichiers ni de processus et ne recherche pas de machines sur le réseau. Après 15 secondes sans rapport, l'ordinateur apparaît déconnecté. Un poste hors ligne peut être retiré depuis ses détails (**Retirer ce poste de la liste**) ; il réapparaît s'il renvoie un rapport.
+
+Chaque client est identifié par son nom d'hôte suivi d'un identifiant aléatoire conservé localement : deux PC portant le même nom (salle clonée) apparaissent séparément.

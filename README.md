@@ -1,49 +1,64 @@
 # Veille-Parc
 
-<img width="500" height="460" alt="Logo éco-tech _ planète terminale et arbres" src="https://github.com/user-attachments/assets/65b1cfd4-4fcb-43ab-8677-51bfb1f73802" />
+<img width="500" height="460" alt="Eco-tech logo: terminal planet and trees" src="https://github.com/user-attachments/assets/65b1cfd4-4fcb-43ab-8677-51bfb1f73802" />
 
+*[Version française](README.fr.md)*
 
-Application de bureau multiplateforme pour le projet de supervision du parc informatique du lycée. L'application utilise une fenêtre native Tauri 2, une interface JavaScript et un lanceur Rust.
+Cross-platform desktop application for monitoring the school's computer fleet. It uses a native Tauri 2 window, a JavaScript interface and a Rust backend. The interface is in English by default; French can be selected on the sign-in screen or in **Settings**.
 
-## Préparer l'environnement
+## Set up the environment
 
-Installer Node.js (npm inclus) et Rust (`rustup`). La compilation Tauri demande aussi les outils système de la plateforme :
+Install Node.js (with npm) and Rust (`rustup`). Building Tauri also needs the platform's system tools:
 
-- **Windows :** Microsoft C++ Build Tools et le WebView2 Runtime.
-- **Linux :** les paquets de développement système de Tauri/WebKitGTK pour la distribution utilisée (par exemple `webkit2gtk-4.1`, `build-essential`, `curl`, `wget`, `file`, `libxdo-dev`, `libssl-dev`, `librsvg2-dev` et `libayatana-appindicator3-dev` sur Debian/Ubuntu récents).
+- **Windows:** Microsoft C++ Build Tools and the WebView2 Runtime.
+- **Linux:** the Tauri/WebKitGTK development packages for your distribution (for example `webkit2gtk-4.1`, `build-essential`, `curl`, `wget`, `file`, `libxdo-dev`, `libssl-dev`, `librsvg2-dev` and `libayatana-appindicator3-dev` on recent Debian/Ubuntu).
 
-## Lancer en mode développement
+## Run in development mode
 
-Depuis la racine du dépôt :
+From the repository root:
 
 ```sh
 npm install
 npm run tauri dev
 ```
 
-Une fenêtre Veille-Parc s'ouvre. Pour produire un installateur ou un binaire pour le système courant :
+Run `npm install` again after each fresh clone or ZIP download: the `node_modules/` folder is not in the repository. The first launch compiles the Rust part and takes a few minutes.
+
+To build an installer or a binary for the current system:
 
 ```sh
 npm run tauri build
 ```
 
-Les artefacts sont créés dans `src-tauri/target/release/bundle`. Il faut construire séparément sur Windows et Linux pour obtenir un paquet natif adapté à chaque système.
+Artifacts are created in `src-tauri/target/release/bundle`. Build separately on Windows and on Linux to get a native package for each system.
 
-## État actuel
+## Administrator account
 
-L'application lit réellement le nom du PC, le système d'exploitation, l'occupation CPU/RAM, les volumes de disque (espace utilisé et restant), les adresses IP/masques/MAC des interfaces et le temps depuis le démarrage. Clique sur un PC pour développer ses détails : graphique CPU/RAM des 30 dernières minutes, stockage et réseau. La recherche accepte un nom de PC ou une adresse IP. Les postes déjà vus sont conservés dans `clients.json` (dossier de configuration) et réapparaissent hors ligne au redémarrage de l'admin. Les informations locales sont actualisées toutes les quatre secondes.
+On first launch, Veille-Parc asks you to create the administrator account (username and password of at least 8 characters). The console, the pairing code and the notification settings stay locked until you sign in.
 
-## Journal, performances et alertes
+- The password is stored as an Argon2id hash in `admin-account.json`, readable only by your user on Linux.
+- After 5 failed sign-ins, attempts are blocked for 30 seconds, then for twice as long after each new failure (up to 15 minutes).
+- The console locks itself after 15 minutes without keyboard or mouse activity. Change the delay, or disable it with 0, in **Settings**. The **Lock** button in the sidebar locks it immediately.
+- Sign-ins, failures, sign-outs, automatic locks and password changes appear in the activity log.
+- **Forgotten password:** close Veille-Parc, delete `admin-account.json` from the configuration folder, then create a new account. Monitoring data is kept.
 
-- **Journal des sessions :** connexions et déconnexions des clients, IP source, refus du code d'association et échecs de notification. Cinq refus du code depuis la même IP en une minute créent une alerte de sécurité. L'application n'a pas de comptes d'utilisateurs : elle ne peut donc pas enregistrer de connexion ou de déconnexion d'un utilisateur humain. Le journal conserve les événements pendant 90 jours et affiche les 10 000 plus récents.
-- **Performances :** chaque rapport Linux est associé à la route reçue, une version de l'application et un identifiant de trace. Veille-Parc affiche CPU, RAM, disque, latence P95/P99 de réception, débit et erreurs HTTP sur les cinq dernières minutes. Les mesures brutes sont consultables sur 24 heures ; les percentiles agrégés par tranche de 15 minutes restent 30 jours.
-- **Alertes de performance :** par défaut, le P95 CPU au-dessus de 85 %, RAM au-dessus de 90 % ou disque au-dessus de 95 %, ou la latence P95 du récepteur au-dessus de 800 ms pendant trois minutes ouvre un incident. Le taux d'erreur HTTP supérieur à 2 % pendant cinq minutes déclenche aussi une alerte. Les seuils et durées sont réglables dans « Notifications ». Le retour à la normale ferme l'incident et envoie un message de résolution si un webhook performance est configuré.
-- **Notifications :** trois webhooks HTTPS peuvent être configurés séparément pour les alertes de sécurité, les postes hors ligne et les performances. Les webhooks Discord et Slack compatibles sont pris en charge. Le cooldown par événement est réglable ; les URL restent dans le dossier de configuration utilisateur, avec des permissions privées sous Linux. Les fournisseurs email, SMS et push ne sont pas inclus.
+The configuration folder is `~/.config/fr.lycee.veilleparc/` on Linux and `%APPDATA%\fr.lycee.veilleparc\` on Windows.
 
-## Ajouter un client Linux
+## Features
 
-L'application admin écoute les rapports clients sur le port TCP `38741` et affiche un code d'association dans la section « Associer un client ». Le code est créé automatiquement au premier démarrage et conservé dans le dossier de configuration de l'application. Dans le pare-feu, n'autorise ce port que depuis le réseau local de confiance. Les rapports HTTP ne sont pas chiffrés : ne pas exposer ce port à Internet ou à un réseau public.
+The application reads the PC name, operating system, CPU/RAM usage, disk volumes (used and free space), interface IP/netmask/MAC addresses and uptime. Click a PC to expand its details: CPU/RAM chart of the last 30 minutes, storage and network. Search accepts a PC name or an IP address. Computers already seen are kept in `clients.json` and reappear as offline when the admin app restarts. Local information is refreshed every four seconds.
 
-Le client Linux se trouve dans `client-linux/`. Il envoie CPU, RAM, volumes, état réseau, IP/masque/MAC et temps de démarrage toutes les cinq secondes. Il ne collecte pas de fichiers ni de processus et ne recherche pas de machines sur le réseau. Après 15 secondes sans rapport, l'ordinateur apparaît déconnecté. Un poste hors ligne peut être retiré de la liste depuis ses détails (« Retirer ce poste de la liste ») ; il réapparaît s'il renvoie un rapport.
+## Activity log, performance and alerts
 
-Chaque client est identifié par son nom d'hôte suivi d'un identifiant aléatoire conservé localement : deux PC portant le même nom (salle clonée) apparaissent séparément.
+- **Activity log:** client connections and disconnections, source IP, rejected pairing codes, administrator sign-ins and notification failures. Five rejected codes from the same IP within a minute raise a security alert. The log keeps events for 90 days and shows the 10,000 most recent.
+- **Performance:** each Linux report is linked to the received route, an application version and a trace ID. Veille-Parc shows CPU, RAM, disk, receive latency P95/P99, throughput and HTTP errors over the last five minutes. Raw measurements are kept for 24 hours; percentiles aggregated per 15-minute slot are kept for 30 days.
+- **Performance alerts:** by default, CPU P95 above 85 %, RAM above 90 % or disk above 95 %, or receiver P95 latency above 800 ms for three minutes opens an incident. An HTTP error rate above 2 % for five minutes also raises an alert. Thresholds and durations can be changed in **Notifications**. Returning to normal closes the incident and sends a resolution message if a performance webhook is configured.
+- **Notifications:** three HTTPS webhooks can be configured separately for security alerts, offline computers and performance. Discord and Slack-compatible webhooks are supported. Messages are sent in the interface language. The per-event cooldown is adjustable; URLs stay in the user configuration folder, with private permissions on Linux. Email, SMS and push providers are not included.
+
+## Add a Linux client
+
+The admin application listens for client reports on TCP port `38741` and shows a pairing code in **Pair a client**. The code is created automatically on first launch and kept in the configuration folder. In the firewall, allow this port only from the trusted local network. HTTP reports are not encrypted: do not expose this port to the Internet or to a public network.
+
+The Linux client is in `client-linux/` (see [its README](client-linux/README.md)). It sends CPU, RAM, volumes, network status, IP/netmask/MAC and uptime every five seconds. It does not collect files or processes and does not scan the network. After 15 seconds without a report, the computer appears offline. An offline computer can be removed from its details (**Remove this computer from the list**); it reappears if it sends a new report.
+
+Each client is identified by its host name followed by a random ID stored locally: two PCs with the same name (cloned room) appear separately.

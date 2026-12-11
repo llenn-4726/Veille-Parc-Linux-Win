@@ -29,6 +29,13 @@ struct LocalMetrics {
 struct Report { device_id: String, metrics: LocalMetrics }
 struct Config { server_ip: String, token: String, port: u16 }
 
+/// French when the desktop session is in French (LANGUAGE/LC_ALL/LC_MESSAGES/LANG), English otherwise.
+fn is_french()->bool{
+    ["LANGUAGE","LC_ALL","LC_MESSAGES","LANG"].iter()
+        .find_map(|name|std::env::var(name).ok().filter(|value|!value.is_empty()))
+        .is_some_and(|value|value.to_lowercase().starts_with("fr"))
+}
+fn tr(en:&str,fr:&str)->String{ if is_french(){fr.to_owned()}else{en.to_owned()} }
 fn percent(used: u64, total: u64) -> u8 {
     if total == 0 { 0 } else { ((used as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8 }
 }
@@ -110,39 +117,39 @@ fn load_config(path:&PathBuf) -> Result<Config,String> {
     validate_config(Config{server_ip:ip,token,port})
 }
 fn validate_config(config:Config)->Result<Config,String>{
-    config.server_ip.parse::<std::net::Ipv4Addr>().map_err(|_|"Entre l’adresse IPv4 locale de l’ordinateur admin.".to_owned())?;
-    if config.token.trim().len()<16{return Err("Le code d’association semble incomplet.".into())}
-    if config.port==0{return Err("Le port doit être compris entre 1 et 65535.".into())}
+    config.server_ip.parse::<std::net::Ipv4Addr>().map_err(|_|tr("Enter the local IPv4 address of the admin computer.","Entre l’adresse IPv4 locale de l’ordinateur admin."))?;
+    if config.token.trim().len()<16{return Err(tr("The pairing code looks incomplete.","Le code d’association semble incomplet."))}
+    if config.port==0{return Err(tr("The port must be between 1 and 65535.","Le port doit être compris entre 1 et 65535."))}
     Ok(config)
 }
 fn configure_gui(path:&PathBuf)->Result<Config,String>{
-    gtk::init().map_err(|_|"Impossible d’ouvrir l’interface graphique GTK.".to_owned())?;
+    gtk::init().map_err(|_|tr("Cannot open the GTK graphical interface.","Impossible d’ouvrir l’interface graphique GTK."))?;
     use gtk::prelude::*;
     let previous=load_config(path).ok();
     let port=previous.as_ref().map(|config|config.port).unwrap_or(38741);
     let window=gtk::Window::new(gtk::WindowType::Toplevel);
-    window.set_title("Configurer Veille-Parc Client"); window.set_default_size(480,300); window.set_position(gtk::WindowPosition::Center);
+    window.set_title(&tr("Configure Veille-Parc Client","Configurer Veille-Parc Client")); window.set_default_size(480,300); window.set_position(gtk::WindowPosition::Center);
     let outer=gtk::Box::new(gtk::Orientation::Vertical,12); outer.set_margin_top(24); outer.set_margin_bottom(24); outer.set_margin_start(26); outer.set_margin_end(26);
-    let title=gtk::Label::new(None); title.set_markup("<span size='large' weight='bold'>Associer cet ordinateur à Veille-Parc</span>"); title.set_xalign(0.0); outer.pack_start(&title,false,false,0);
-    let help=gtk::Label::new(Some("Saisis l’adresse IPv4 du PC admin et le code affiché dans sa fenêtre Veille-Parc.")); help.set_line_wrap(true); help.set_xalign(0.0); outer.pack_start(&help,false,false,0);
+    let title=gtk::Label::new(None); title.set_markup(&format!("<span size='large' weight='bold'>{}</span>",tr("Pair this computer with Veille-Parc","Associer cet ordinateur à Veille-Parc"))); title.set_xalign(0.0); outer.pack_start(&title,false,false,0);
+    let help=gtk::Label::new(Some(&tr("Enter the IPv4 address of the admin PC and the code shown in its Veille-Parc window.","Saisis l’adresse IPv4 du PC admin et le code affiché dans sa fenêtre Veille-Parc."))); help.set_line_wrap(true); help.set_xalign(0.0); outer.pack_start(&help,false,false,0);
     let grid=gtk::Grid::new(); grid.set_row_spacing(10); grid.set_column_spacing(12);
-    let ip_label=gtk::Label::new(Some("Adresse IP admin")); ip_label.set_xalign(0.0); let ip_entry=gtk::Entry::new(); ip_entry.set_placeholder_text(Some("ex. 192.168.10.91"));
-    let token_label=gtk::Label::new(Some("Code d’association")); token_label.set_xalign(0.0); let token_entry=gtk::Entry::new(); token_entry.set_visibility(false); token_entry.set_placeholder_text(Some("Code affiché sur le PC admin"));
+    let ip_label=gtk::Label::new(Some(&tr("Admin IP address","Adresse IP admin"))); ip_label.set_xalign(0.0); let ip_entry=gtk::Entry::new(); ip_entry.set_placeholder_text(Some(&tr("e.g. 192.168.10.91","ex. 192.168.10.91")));
+    let token_label=gtk::Label::new(Some(&tr("Pairing code","Code d’association"))); token_label.set_xalign(0.0); let token_entry=gtk::Entry::new(); token_entry.set_visibility(false); token_entry.set_placeholder_text(Some(&tr("Code shown on the admin PC","Code affiché sur le PC admin")));
     if let Some(config)=previous { ip_entry.set_text(&config.server_ip); token_entry.set_text(&config.token); }
     grid.attach(&ip_label,0,0,1,1); grid.attach(&ip_entry,1,0,1,1); grid.attach(&token_label,0,1,1,1); grid.attach(&token_entry,1,1,1,1); outer.pack_start(&grid,false,false,0);
-    let status=gtk::Label::new(Some(&format!("Le port TCP {port} doit être autorisé entre les deux PC."))); status.set_xalign(0.0); status.set_line_wrap(true); outer.pack_start(&status,false,false,0);
+    let status=gtk::Label::new(Some(&tr(&format!("TCP port {port} must be allowed between the two PCs."),&format!("Le port TCP {port} doit être autorisé entre les deux PC.")))); status.set_xalign(0.0); status.set_line_wrap(true); outer.pack_start(&status,false,false,0);
     let buttons=gtk::Box::new(gtk::Orientation::Horizontal,8); buttons.set_halign(gtk::Align::End);
-    let cancel=gtk::Button::with_label("Annuler"); let save=gtk::Button::with_label("Enregistrer et démarrer"); buttons.pack_start(&cancel,false,false,0); buttons.pack_start(&save,false,false,0); outer.pack_start(&buttons,false,false,0);
+    let cancel=gtk::Button::with_label(&tr("Cancel","Annuler")); let save=gtk::Button::with_label(&tr("Save and start","Enregistrer et démarrer")); buttons.pack_start(&cancel,false,false,0); buttons.pack_start(&save,false,false,0); outer.pack_start(&buttons,false,false,0);
     window.add(&outer); let result:Rc<RefCell<Option<Config>>>=Rc::new(RefCell::new(None));
     {let result=result.clone();let ip=ip_entry.clone();let token=token_entry.clone();let status=status.clone();save.connect_clicked(move |_|{
       match validate_config(Config{server_ip:ip.text().trim().to_string(),token:token.text().trim().to_string(),port}){
-        Ok(config)=>{*result.borrow_mut()=Some(config);status.set_text("Configuration enregistrée. Démarrage du client…");gtk::main_quit();},
+        Ok(config)=>{*result.borrow_mut()=Some(config);status.set_text(&tr("Configuration saved. Starting the client…","Configuration enregistrée. Démarrage du client…"));gtk::main_quit();},
         Err(error)=>status.set_text(&error),
       }
     });}
     cancel.connect_clicked(|_|gtk::main_quit()); window.connect_delete_event(|_,_|{gtk::main_quit();gtk::glib::Propagation::Proceed}); window.show_all(); gtk::main();
     let saved=result.borrow_mut().take();
-    saved.ok_or_else(||"Configuration annulée.".into())
+    saved.ok_or_else(||tr("Configuration cancelled.","Configuration annulée."))
 }
 fn send_report(ip:&str,port:u16,token:&str,report:&Report)->Result<(),String>{
     let address=format!("{ip}:{port}").to_socket_addrs().map_err(|e|e.to_string())?.next().ok_or("Adresse serveur invalide")?;
