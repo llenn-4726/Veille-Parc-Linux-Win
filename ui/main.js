@@ -189,7 +189,7 @@ function alerts() {
 }
 function renderAlerts(target) {
   const items = alerts();
-  target.innerHTML = items.length ? items.map((item) => `<div class="alert-item"><span class="alert-symbol">⚠</span><div><b>${escapeHtml(item.name)}</b><br>${escapeHtml(item.message)}</div><span class="alert-time">${escapeHtml(item.age)}</span></div>`).join('') : `<div class="no-alerts">${t('alerts.none')}</div>`;
+  target.innerHTML = items.length ? items.map((item) => `<div class="alert-item"><span class="alert-symbol" aria-hidden="true"></span><div><b>${escapeHtml(item.name)}</b><br>${escapeHtml(item.message)}</div><span class="alert-time">${escapeHtml(item.age)}</span></div>`).join('') : `<div class="no-alerts">${t('alerts.none')}</div>`;
 }
 function render() {
   if (!auth.authenticated) return;
@@ -286,10 +286,8 @@ async function saveNotificationSettings(event) {
   catch (error) { setStatus('#settingsStatus', errorText(error), true); }
 }
 async function testNotifications() {
-  const button = $('#testNotifications'); button.disabled = true; setStatus('#settingsStatus', t('notif.sending'));
-  try { const count = await call('send_test_notification'); setStatus('#settingsStatus', t('notif.testSent', { count })); }
-  catch (error) { setStatus('#settingsStatus', errorText(error), true); }
-  finally { button.disabled = false; }
+  const button = $('#testNotifications'); button.disabled = true; setStatus('#settingsStatus', '');
+  try { await channelsUi.testAll($('#testAllResult')); } finally { button.disabled = false; }
 }
 
 // ---------- Navigation and start-up ----------

@@ -337,6 +337,28 @@ const en = {
   'error.ntfyServer': 'The ntfy server must be an HTTPS address.',
   'error.ntfyTopic': 'The topic must have 6 to 64 letters, digits, dashes or underscores.',
   'error.tooManyChannels': 'Twenty channels maximum.',
+  'result.testOk': 'Test message sent',
+  'result.testOkHint': 'Check that it arrived in {app}.',
+  'result.testFailed': 'Test failed',
+  'result.saveFailed': 'Cannot save this channel',
+  'result.serviceReply': 'Service reply: “{reply}”',
+  'result.technical': 'Technical detail: {code}',
+  'result.allOk': 'All {count} channel(s) received the test.',
+  'result.someFailed': '{failed} of {count} channel(s) failed.',
+  'error.netTimeout': 'The service did not answer within 8 seconds.',
+  'error.netConnect': 'Cannot reach the service.',
+  'error.httpStatus': 'The service refused the message (HTTP {0}).',
+  'hint.netConnect': 'Check this PC’s Internet connection and the address. A firewall or proxy may block the request.',
+  'hint.netTimeout': 'The service may be slow or blocked by the network. Try again in a moment.',
+  'hint.400': 'The service refused the content. Check the fields of this channel.',
+  'hint.401': 'Access refused: the token or key is wrong, expired or revoked.',
+  'hint.404': 'Address not found: the webhook was deleted or the link is incomplete. Copy it again from the app.',
+  'hint.429': 'Too many messages in a short time. Wait a minute, then test again.',
+  'hint.5xx': 'The service is having trouble. Try again later.',
+  'hint.telegram.400': 'Telegram cannot find this chat. Send a message to the bot, then use Detect chat again.',
+  'hint.telegram.404': 'Telegram does not recognise this bot token. Copy it again from @BotFather.',
+  'hint.validation': 'Fix this field, then test again.',
+  'hint.generic': 'Check the channel settings, then test again.',
   'footer': 'Veille-Parc · Fleet monitoring prototype · refreshed every 4 seconds',
 };
 
@@ -675,6 +697,28 @@ const fr = {
   'error.ntfyServer': 'Le serveur ntfy doit être une adresse HTTPS.',
   'error.ntfyTopic': 'Le sujet doit contenir 6 à 64 lettres, chiffres, tirets ou soulignés.',
   'error.tooManyChannels': 'Vingt canaux maximum.',
+  'result.testOk': 'Message de test envoyé',
+  'result.testOkHint': 'Vérifie qu’il est bien arrivé dans {app}.',
+  'result.testFailed': 'Échec du test',
+  'result.saveFailed': 'Impossible d’enregistrer ce canal',
+  'result.serviceReply': 'Réponse du service : « {reply} »',
+  'result.technical': 'Détail technique : {code}',
+  'result.allOk': 'Les {count} canal(aux) ont reçu le test.',
+  'result.someFailed': '{failed} canal(aux) sur {count} en échec.',
+  'error.netTimeout': 'Le service n’a pas répondu en 8 secondes.',
+  'error.netConnect': 'Impossible de joindre le service.',
+  'error.httpStatus': 'Le service a refusé le message (HTTP {0}).',
+  'hint.netConnect': 'Vérifie la connexion Internet de ce PC et l’adresse. Un pare-feu ou un proxy peut bloquer la requête.',
+  'hint.netTimeout': 'Le service est peut-être lent ou bloqué par le réseau. Réessaie dans un instant.',
+  'hint.400': 'Le service a refusé le contenu. Vérifie les champs de ce canal.',
+  'hint.401': 'Accès refusé : le jeton ou la clé est faux, expiré ou révoqué.',
+  'hint.404': 'Adresse introuvable : le webhook a été supprimé ou le lien est incomplet. Recopie-le depuis l’application.',
+  'hint.429': 'Trop de messages en peu de temps. Attends une minute, puis reteste.',
+  'hint.5xx': 'Le service rencontre un problème. Réessaie plus tard.',
+  'hint.telegram.400': 'Telegram ne trouve pas cette conversation. Envoie un message au bot, puis utilise à nouveau Détecter la conversation.',
+  'hint.telegram.404': 'Telegram ne reconnaît pas ce jeton de bot. Recopie-le depuis @BotFather.',
+  'hint.validation': 'Corrige ce champ, puis reteste.',
+  'hint.generic': 'Vérifie les réglages du canal, puis reteste.',
   'footer': 'Veille-Parc · Prototype de supervision · actualisation toutes les 4 secondes',
 };
 
@@ -717,6 +761,7 @@ export function translateDetail(details) {
     const data = Object.fromEntries(details.split(';').map((pair) => pair.split('=')));
     return t('detail.incident', { ...data, metric: t(`metric.${data.metric}`) });
   }
+  if (details.startsWith('notifyError:')) return `${t('detail.notificationFailed')} — ${translateMessage(details.slice('notifyError:'.length))}`;
   return details in en ? t(details) : details;
 }
 

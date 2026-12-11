@@ -95,9 +95,34 @@ fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder().timeout(Duration::from_secs(8)).build().map_err(|_| "error.webhookSend".to_string())
 }
 
+/// Error code for a request that got no HTTP answer.
+fn network_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() { "error.netTimeout".into() }
+    else if error.is_connect() { "error.netConnect".into() }
+    else { "error.webhookSend".into() }
+}
+
+/// Short explanation returned by the service: Discord `message`, Telegram `description`,
+/// Slack plain text such as `invalid_token`, otherwise the first line of the body.
+fn service_detail(body: &str) -> String {
+    let from_json = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|value| {
+        ["message", "description", "error", "detail"].iter().find_map(|key| value.get(*key).and_then(|item| item.as_str()).map(str::to_owned))
+    });
+    let text = from_json.unwrap_or_else(|| {
+        let stripped: String = body.split('<').map(|part| part.split_once('>').map_or(part, |(_, rest)| rest)).collect();
+        stripped.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").to_owned()
+    });
+    // '|' separates the parameters of an error code; keep the message short.
+    text.replace('|', "/").chars().take(160).collect()
+}
+
+/// Turns a response into `Ok` or `error.httpStatus|<code>|<detail>`.
 fn check(response: reqwest::Result<reqwest::blocking::Response>) -> Result<(), String> {
-    let response = response.map_err(|_| "error.webhookSend".to_string())?;
-    if response.status().is_success() { Ok(()) } else { Err(format!("error.webhookStatus|{}", response.status().as_u16())) }
+    let response = response.map_err(|error| network_error(&error))?;
+    let status = response.status();
+    if status.is_success() { return Ok(()); }
+    let body = response.text().unwrap_or_default();
+    Err(format!("error.httpStatus|{}|{}", status.as_u16(), service_detail(&body)))
 }
 
 /// Sends one message to one channel. `event` is "security", "offline", "performance" or "test".
@@ -140,8 +165,9 @@ pub struct TelegramChat { pub chat_id: String, pub title: String }
 pub fn telegram_recent_chats(token: &str) -> Result<Vec<TelegramChat>, String> {
     let probe = NotificationChannel { provider: "telegram".into(), token: token.into(), chat_id: "0".into(), events: vec!["security".into()], ..Default::default() };
     validate(&probe)?;
-    let response = client()?.get(format!("https://api.telegram.org/bot{}/getUpdates", token.trim())).send().map_err(|_| "error.webhookSend".to_string())?;
-    if !response.status().is_success() { return Err("error.telegramToken".into()); }
+    let response = client()?.get(format!("https://api.telegram.org/bot{}/getUpdates", token.trim())).send().map_err(|error| network_error(&error))?;
+    if matches!(response.status().as_u16(), 401 | 404) { return Err("error.telegramToken".into()); }
+    if !response.status().is_success() { return check(Ok(response)).map(|_| Vec::new()); }
     let body: serde_json::Value = response.json().map_err(|_| "error.webhookSend".to_string())?;
     let mut chats: Vec<TelegramChat> = Vec::new();
     for update in body["result"].as_array().into_iter().flatten().rev() {
@@ -222,6 +248,25 @@ mod tests {
         assert_eq!((channels[0].provider.as_str(), channels[0].events.clone()), ("discord", vec!["security".to_string(), "offline".to_string()]));
         assert_eq!((channels[1].provider.as_str(), channels[1].events.clone()), ("slack", vec!["performance".to_string()]));
         assert!(channels.iter().all(|channel| validate(channel).is_ok()));
+    }
+
+    #[test]
+    fn service_error_details_are_extracted() {
+        assert_eq!(service_detail(r#"{"message": "Unknown Webhook", "code": 10015}"#), "Unknown Webhook");
+        assert_eq!(service_detail(r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#), "Bad Request: chat not found");
+        assert_eq!(service_detail("invalid_token"), "invalid_token");
+        assert_eq!(service_detail("<html><body><p>APIKey is invalid</p></body></html>"), "APIKey is invalid");
+        assert_eq!(service_detail("a|b"), "a/b");
+        assert_eq!(service_detail(&"x".repeat(500)).len(), 160);
+    }
+
+    #[test]
+    fn unreachable_service_reports_a_network_error() {
+        // Nothing listens on this local port: the request fails without reaching any service.
+        let mut item = channel("webhook");
+        item.url = "https://127.0.0.1:9/hook".into();
+        let error = send(&item, "test", "hello").unwrap_err();
+        assert!(error == "error.netConnect" || error == "error.webhookSend", "{error}");
     }
 
     #[test]

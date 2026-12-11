@@ -541,8 +541,9 @@ fn notify(state: &AdminState, kind: &str, key: &str, message: String, force: boo
         for channel in targets {
             let result = channels::send(&channel, &kind, &message);
             let Ok(mut data) = data_arc.lock() else { return; };
-            let (event_type, detail) = if result.is_ok() { ("notification_sent", "detail.notificationSent") } else { ("notification_failed", "detail.notificationFailed") };
-            push_audit(&config_dir, &mut data, event_type, "", &channel.label(), "", detail, now_secs());
+            // A failure keeps its cause ("notifyError:<code>") so the log explains what went wrong.
+            let (event_type, detail) = match &result { Ok(()) => ("notification_sent", "detail.notificationSent".to_string()), Err(error) => ("notification_failed", format!("notifyError:{error}")) };
+            push_audit(&config_dir, &mut data, event_type, "", &channel.label(), "", &detail, now_secs());
             if let Err(error) = result { eprintln!("Notification {} : {error}", channel.provider); }
         }
     });
@@ -970,16 +971,22 @@ fn test_message(lang: &str, channel: &channels::NotificationChannel) -> String {
         format!("✅ Test de notification Veille-Parc · le canal « {} » est opérationnel.", channel.label()))
 }
 
-/// Sends a test message to every enabled channel.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelTestResult { id: String, provider: String, name: String, error: Option<String> }
+
+/// Sends a test message to every enabled channel and reports each result.
 #[tauri::command]
-async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<usize, String> {
+async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<Vec<ChannelTestResult>, String> {
     require_auth(&state)?;
     let targets: Vec<channels::NotificationChannel> = state.data.lock().map_err(|_| "error.settingsUnavailable".to_string())?.settings.channels.iter().filter(|channel| channel.enabled).cloned().collect();
     if targets.is_empty() { return Err("error.noWebhook".into()); }
     let lang = state.lang();
     tauri::async_runtime::spawn_blocking(move || {
-        for channel in &targets { channels::send(channel, "test", &test_message(&lang, channel))?; }
-        Ok(targets.len())
+        Ok(targets.iter().map(|channel| ChannelTestResult {
+            id: channel.id.clone(), provider: channel.provider.clone(), name: channel.label(),
+            error: channels::send(channel, "test", &test_message(&lang, channel)).err(),
+        }).collect())
     }).await.map_err(|_| "error.webhookSend".to_string())?
 }
 
