@@ -274,6 +274,19 @@ body.locked .auth-screen { display: grid; place-items: center; min-height: 100vh
 .security-note p { margin-top: 5px; font-size: 12px; line-height: 1.55; }
 .settings-card + .security-note { margin-top: 14px; }
 
+/* Phone access card on the pairing page */
+.mobile-card { margin-top: 14px; }
+.mobile-head { display: flex; align-items: flex-start; gap: 12px; }
+.mobile-head > div { flex: 1; }
+.mobile-head .settings-help { margin-bottom: 0; }
+.mobile-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+.mobile-fields .address-list, .mobile-fields .token-row { margin-top: 8px; }
+#mobileDetails .settings-help { margin: 12px 0 0; }
+.mobile-card .settings-actions { margin-top: 16px; }
+.event-muted { background: var(--surface-muted); color: var(--muted); border: 1px solid var(--border); }
+.phone-tag { background: #eef1f8; color: #4f5f8a; }
+.muted-value { color: var(--muted); }
+
 /* ---------- Tables ---------- */
 
 .table-wrap { overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
@@ -382,6 +395,6 @@ body.locked .auth-screen { display: grid; place-items: center; min-height: 100vh
   .sidebar-account { margin-top: 10px; }
   .main-area { padding: 20px 16px; }
   .topbar, .welcome, .view-intro, .section-heading { flex-direction: column; align-items: flex-start; }
-  .stats, .metrics, .network-details, .settings-grid { grid-template-columns: 1fr; }
+  .stats, .metrics, .network-details, .settings-grid, .mobile-fields { grid-template-columns: 1fr; }
   .view-intro input { width: 100%; }
 }

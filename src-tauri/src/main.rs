@@ -27,6 +27,7 @@ const MAX_REPORT_BYTES: u64 = 256 * 1024;
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 const HISTORY_MAX_POINTS: usize = 360;
 const REPORT_INTERVAL_SECS: u64 = 5;
+const RECEIVER_PORT: u16 = 38741;
 // Tolérance sur la durée couverte par la fenêtre d'alerte : les rapports arrivent toutes les ~5 s,
 // donc le premier échantillon tombe rarement pile au début de la fenêtre.
 const SUSTAIN_TOLERANCE_SECS: u64 = 2 * REPORT_INTERVAL_SECS;
@@ -51,6 +52,13 @@ struct LocalMetrics {
     host_name: String, os_name: String, cpu_percent: u8, cpu_count: usize,
     ram_total_bytes: u64, ram_used_bytes: u64, ram_percent: u8,
     uptime_seconds: u64, disks: Vec<DiskInfo>, network: NetworkInfo,
+    /// Sent by the Android app ("phone"); absent for computers. Phones cannot read CPU usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    battery_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    battery_charging: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -265,6 +273,58 @@ struct AdminState {
     clients_dirty: Arc<AtomicBool>,
     prefs: Arc<Mutex<Preferences>>,
     auth: Arc<Mutex<account::AuthState>>,
+    mobile: Arc<Mutex<MobileAccess>>,
+}
+
+// ---------- Read-only access for the phone app ----------
+
+const MOBILE_ACCESS_FILE: &str = "mobile-access.json";
+/// A phone that has not polled for this long is logged again as a new connection.
+const MOBILE_SESSION_GAP_SECS: u64 = 10 * 60;
+
+/// Read-only access to the fleet for the Android app. Off by default, with its own code:
+/// the pairing code lets a computer send reports, it must not also reveal the whole fleet.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct MobileAccess {
+    enabled: bool,
+    token: String,
+    #[serde(skip)]
+    last_seen: HashMap<String, u64>,
+}
+
+impl Default for MobileAccess {
+    fn default() -> Self { Self { enabled: false, token: new_mobile_token(), last_seen: HashMap::new() } }
+}
+
+fn new_mobile_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]) }
+
+fn load_mobile_access(config_dir: &Path) -> MobileAccess {
+    let path = config_dir.join(MOBILE_ACCESS_FILE);
+    match fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<MobileAccess>(&text).ok()).filter(|access| access.token.len() >= 16) {
+        Some(access) => access,
+        None => { let access = MobileAccess::default(); let _ = save_mobile_access(config_dir, &access); access }
+    }
+}
+
+fn save_mobile_access(config_dir: &Path, access: &MobileAccess) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(access).map_err(|_| "error.settingsSave".to_string())?;
+    write_private(&config_dir.join(MOBILE_ACCESS_FILE), &bytes).map_err(|_| "error.settingsSave".to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileAccessInfo { enabled: bool, token: String, port: u16 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileOverview {
+    generated_at: u64,
+    app_version: String,
+    offline_after_secs: u64,
+    admin: LocalMetrics,
+    clients: Vec<ClientSnapshot>,
+    incidents: Vec<ActiveIncident>,
 }
 
 impl AdminState {
@@ -325,6 +385,7 @@ fn collect_metrics() -> LocalMetrics {
         cpu_percent, cpu_count: system.cpus().len(), ram_total_bytes, ram_used_bytes,
         ram_percent: percent(ram_used_bytes, ram_total_bytes), uptime_seconds: System::uptime(), disks,
         network: NetworkInfo { connected, interfaces },
+        device_kind: None, battery_percent: None, battery_charging: None,
     }
 }
 
@@ -692,14 +753,56 @@ async fn get_local_metrics(state: tauri::State<'_, AdminState>) -> Result<LocalM
 #[tauri::command]
 fn get_clients(state: tauri::State<'_, AdminState>) -> Result<Vec<ClientSnapshot>, String> {
     require_auth(&state)?;
-    Ok({
+    Ok(client_snapshots(&state))
+}
+
+fn client_snapshots(state: &AdminState) -> Vec<ClientSnapshot> {
     let mut list: Vec<ClientSnapshot> = state.clients.lock().map(|clients| clients.iter().map(|(id, client)| ClientSnapshot {
         device_id: id.clone(), metrics: client.metrics.clone(), last_seen: client.last_seen, online: client.online, source_ip: client.source_ip.clone(),
     }).collect()).unwrap_or_default();
     // Ordre stable (l'ordre d'un HashMap change au gré des insertions et faisait sauter les cartes).
     list.sort_by(|a, b| a.metrics.host_name.to_lowercase().cmp(&b.metrics.host_name.to_lowercase()).then_with(|| a.device_id.cmp(&b.device_id)));
     list
-    })
+}
+
+#[tauri::command]
+fn get_mobile_access(state: tauri::State<'_, AdminState>) -> Result<MobileAccessInfo, String> {
+    require_auth(&state)?;
+    let access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
+    Ok(MobileAccessInfo { enabled: access.enabled, token: access.token.clone(), port: RECEIVER_PORT })
+}
+
+#[tauri::command]
+fn set_mobile_access(state: tauri::State<'_, AdminState>, enabled: bool) -> Result<(), String> {
+    require_auth(&state)?;
+    {
+        let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
+        if access.enabled == enabled { return Ok(()); }
+        access.enabled = enabled;
+        save_mobile_access(&state.config_dir, &access)?;
+    }
+    let username = admin_name(&state);
+    audit(&state, if enabled { "mobile_access_enabled" } else { "mobile_access_disabled" }, &username, if enabled { "detail.mobileEnabled" } else { "detail.mobileDisabled" });
+    Ok(())
+}
+
+#[tauri::command]
+fn regenerate_mobile_token(state: tauri::State<'_, AdminState>) -> Result<String, String> {
+    require_auth(&state)?;
+    let token = {
+        let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
+        access.token = new_mobile_token();
+        access.last_seen.clear();
+        save_mobile_access(&state.config_dir, &access)?;
+        access.token.clone()
+    };
+    let username = admin_name(&state);
+    audit(&state, "mobile_code_regenerated", &username, "detail.mobileRegenerated");
+    Ok(token)
+}
+
+fn admin_name(state: &AdminState) -> String {
+    state.auth.lock().ok().and_then(|auth| auth.session.as_ref().map(|session| session.username.clone())).unwrap_or_default()
 }
 
 #[derive(Serialize)]
@@ -1005,6 +1108,65 @@ async fn telegram_detect_chats(state: tauri::State<'_, AdminState>, token: Strin
     tauri::async_runtime::spawn_blocking(move || channels::telegram_recent_chats(&token)).await.map_err(|_| "error.webhookSend".to_string())?
 }
 
+/// Counts rejected codes per source address: each failure is logged (up to 10 a minute) and
+/// the fifth in a minute raises a security notification.
+fn record_auth_failure(state: &AdminState, source_ip: &str, now: u64, mobile: bool) {
+    let (key, failed_event, failed_detail, anomaly_detail) = if mobile {
+        (format!("mobile:{source_ip}"), "mobile_auth_failed", "detail.mobileAuthFailed", "detail.mobileAuthAnomaly")
+    } else {
+        (source_ip.to_owned(), "pairing_auth_failed", "detail.authFailed", "detail.authAnomaly")
+    };
+    let anomaly = if let Ok(mut data) = state.data.lock() {
+        let attempts = data.auth_failures.entry(key).or_insert((now, 0));
+        if now.saturating_sub(attempts.0) > 60 { *attempts = (now, 0); }
+        attempts.1 = attempts.1.saturating_add(1);
+        let count = attempts.1;
+        if count <= 10 { push_audit(&state.config_dir, &mut data, failed_event, "", "", source_ip, failed_detail, now); }
+        if count == 5 {
+            push_audit(&state.config_dir, &mut data, "pairing_auth_anomaly", "", "", source_ip, anomaly_detail, now);
+            true
+        } else { false }
+    } else { false };
+    if anomaly {
+        let message = if mobile {
+            tr(&state.lang(), format!("🔐 Veille-Parc · 5 phone access codes rejected in less than a minute from {source_ip}."), format!("🔐 Veille-Parc · 5 codes d'accès téléphone refusés en moins d'une minute depuis {source_ip}."))
+        } else {
+            tr(&state.lang(), format!("🔐 Veille-Parc · 5 pairing codes rejected in less than a minute from {source_ip}."), format!("🔐 Veille-Parc · 5 codes d'association refusés en moins d'une minute depuis {source_ip}."))
+        };
+        notify(state, "security", &format!("auth:{source_ip}"), message, false);
+    }
+}
+
+/// `GET /api/mobile/overview`: the fleet as the phone app shows it. Returns (status, body).
+/// 403 while phone access is off, 401 for a wrong code (counted like rejected pairing codes).
+fn mobile_overview(state: &AdminState, request: &tiny_http::Request, source_ip: &str, now: u64) -> (u16, String) {
+    let presented = request.headers().iter().find(|header| header.field.equiv("Authorization")).map(|header| header.value.as_str().to_owned()).unwrap_or_default();
+    let new_session = {
+        let Ok(mut access) = state.mobile.lock() else { return (500, r#"{"error":"unavailable"}"#.into()); };
+        if !access.enabled { return (403, r#"{"error":"disabled"}"#.into()); }
+        let expected = format!("Bearer {}", access.token);
+        if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+            drop(access);
+            record_auth_failure(state, source_ip, now, true);
+            return (401, r#"{"error":"unauthorized"}"#.into());
+        }
+        let previous = access.last_seen.insert(source_ip.to_owned(), now);
+        previous.is_none_or(|seen| now.saturating_sub(seen) > MOBILE_SESSION_GAP_SECS)
+    };
+    if new_session {
+        if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "mobile_connected", "", "", source_ip, "detail.mobileConnected", now); }
+    }
+    let overview = MobileOverview {
+        generated_at: now,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        offline_after_secs: OFFLINE_AFTER_SECS,
+        admin: collect_metrics(),
+        clients: client_snapshots(state),
+        incidents: state.data.lock().map(|data| data.incidents.values().cloned().collect()).unwrap_or_default(),
+    };
+    match serde_json::to_string(&overview) { Ok(body) => (200, body), Err(_) => (500, r#"{"error":"unavailable"}"#.into()) }
+}
+
 fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
     let started = Instant::now();
     let now = now_secs();
@@ -1012,7 +1174,13 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
     let source_ip = request.remote_addr().map(|address| address.ip().to_string()).unwrap_or_default();
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
     let state_code;
-    let mut response = if request.method() != &tiny_http::Method::Post || route != "/api/report" {
+    let mut response = if request.method() == &tiny_http::Method::Get && route == "/api/mobile/overview" {
+        let (code, body) = mobile_overview(state, &request, &source_ip, now);
+        state_code = code;
+        tiny_http::Response::from_string(body).with_status_code(code)
+            .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).expect("Header JSON valide"))
+            .with_header(tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).expect("Header cache valide"))
+    } else if request.method() != &tiny_http::Method::Post || route != "/api/report" {
         state_code = 404;
         tiny_http::Response::from_string("Not found").with_status_code(404)
     } else {
@@ -1020,21 +1188,7 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
         let authorized = request.headers().iter().any(|header| header.field.equiv("Authorization") && constant_time_eq(header.value.as_str().as_bytes(), expected.as_bytes()));
         if !authorized {
             state_code = 401;
-            let anomaly = if let Ok(mut data) = state.data.lock() {
-                let attempts = data.auth_failures.entry(source_ip.clone()).or_insert((now, 0));
-                if now.saturating_sub(attempts.0) > 60 { *attempts = (now, 0); }
-                attempts.1 = attempts.1.saturating_add(1);
-                let count = attempts.1;
-                if count <= 10 { push_audit(&state.config_dir, &mut data, "pairing_auth_failed", "", "", &source_ip, "detail.authFailed", now); }
-                if count == 5 {
-                    push_audit(&state.config_dir, &mut data, "pairing_auth_anomaly", "", "", &source_ip, "detail.authAnomaly", now);
-                    true
-                } else { false }
-            } else { false };
-            if anomaly {
-                let message = tr(&state.lang(), format!("🔐 Veille-Parc · 5 pairing codes rejected in less than a minute from {source_ip}."), format!("🔐 Veille-Parc · 5 codes d'association refusés en moins d'une minute depuis {source_ip}."));
-                notify(state, "security", &format!("auth:{source_ip}"), message, false);
-            }
+            record_auth_failure(state, &source_ip, now, false);
             tiny_http::Response::from_string("Unauthorized").with_status_code(401)
         } else if request.body_length().is_some_and(|length| length as u64 > MAX_REPORT_BYTES) {
             state_code = 413;
@@ -1099,7 +1253,7 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
 
 fn start_receiver(state: Arc<AdminState>) {
     thread::spawn(move || {
-        let server = match tiny_http::Server::http("0.0.0.0:38741") {
+        let server = match tiny_http::Server::http(("0.0.0.0", RECEIVER_PORT)) {
             Ok(server) => server,
             Err(error) => { eprintln!("Serveur clients Veille-Parc indisponible : {error}"); return; }
         };
@@ -1157,7 +1311,8 @@ fn main() {
             let clients = Arc::new(Mutex::new(load_clients(&config_dir)));
             let data = Arc::new(Mutex::new(load_runtime(&config_dir, now)));
             let prefs = Arc::new(Mutex::new(load_preferences(&config_dir)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())) });
+            let mobile = Arc::new(Mutex::new(load_mobile_access(&config_dir)));
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile });
             start_receiver(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
@@ -1166,7 +1321,8 @@ fn main() {
             get_local_metrics, get_clients, get_device_history, forget_client, get_pairing_token, get_audit_events,
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
             get_notification_settings, save_notification_settings, send_test_notification, test_channel, telegram_detect_chats,
-            get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock
+            get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock,
+            get_mobile_access, set_mobile_access, regenerate_mobile_token
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -1215,7 +1371,57 @@ mod tests {
             clients_dirty: Arc::new(AtomicBool::new(false)),
             prefs: Arc::new(Mutex::new(Preferences::default())),
             auth: Arc::new(Mutex::new(account::AuthState::default())),
+            mobile: Arc::new(Mutex::new(MobileAccess::default())),
         })
+    }
+
+    fn get(address: std::net::SocketAddr, path: &str, token: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        let code = response.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+        (code, response.split_once("\r\n\r\n").map(|(_, body)| body.to_owned()).unwrap_or_default())
+    }
+
+    #[test]
+    fn mobile_overview_requires_access_and_its_own_code() {
+        let state = test_state();
+        let address = start_test_server(&state);
+        let phone = json!({"deviceId": "pixel-1", "metrics": {
+            "hostName": "Pixel 8", "osName": "Android 15", "cpuPercent": 0, "cpuCount": 8,
+            "ramTotalBytes": 8000, "ramUsedBytes": 4000, "ramPercent": 50, "uptimeSeconds": 60,
+            "disks": [], "network": {"connected": true, "interfaces": []},
+            "deviceKind": "phone", "batteryPercent": 76, "batteryCharging": false
+        }}).to_string();
+        assert_eq!(post(address, &state.token, &phone), 200);
+        let mobile_token = state.mobile.lock().unwrap().token.clone();
+        assert_eq!(get(address, "/api/mobile/overview", &mobile_token).0, 403, "access is off by default");
+        state.mobile.lock().unwrap().enabled = true;
+        assert_eq!(get(address, "/api/mobile/overview", &state.token).0, 401, "the pairing code must not open the fleet view");
+        assert_eq!(get(address, "/api/mobile/overview", "wrong").0, 401);
+        let (code, body) = get(address, "/api/mobile/overview", &mobile_token);
+        assert_eq!(code, 200);
+        let overview: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let client = &overview["clients"][0];
+        assert_eq!(client["deviceId"], "pixel-1");
+        assert_eq!(client["metrics"]["batteryPercent"], 76);
+        assert_eq!(client["metrics"]["deviceKind"], "phone");
+        assert!(overview["admin"]["hostName"].is_string());
+        assert!(overview["admin"].get("batteryPercent").is_none(), "computers do not send phone fields");
+        let events: Vec<String> = state.data.lock().unwrap().audit.iter().map(|event| event.event_type.clone()).collect();
+        assert_eq!(events.iter().filter(|event| *event == "mobile_auth_failed").count(), 2);
+        assert_eq!(events.iter().filter(|event| *event == "mobile_connected").count(), 1);
+        assert_eq!(get(address, "/api/mobile/overview", &mobile_token).0, 200);
+        let connected = state.data.lock().unwrap().audit.iter().filter(|event| event.event_type == "mobile_connected").count();
+        assert_eq!(connected, 1, "polling again soon is not a new connection");
+    }
+
+    #[test]
+    fn old_reports_and_saved_clients_still_load() {
+        let metrics: LocalMetrics = serde_json::from_str(r#"{"hostName":"PC","osName":"Linux","cpuPercent":1,"cpuCount":2,"ramTotalBytes":1,"ramUsedBytes":1,"ramPercent":100,"uptimeSeconds":1,"disks":[],"network":{"connected":true,"interfaces":[]}}"#).unwrap();
+        assert!(metrics.device_kind.is_none() && metrics.battery_percent.is_none());
     }
 
     fn start_test_server(state: &Arc<AdminState>) -> std::net::SocketAddr {

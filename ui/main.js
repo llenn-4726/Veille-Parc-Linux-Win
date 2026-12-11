@@ -28,6 +28,7 @@ const uptime = (seconds) => {
   const dayUnit = getLanguage() === 'fr' ? 'j' : 'd';
   return `${days ? `${days} ${dayUnit} ` : ''}${hours} h ${minutes} min`;
 };
+const textMetric = (label, value) => `<div><div class="metric-label">${label}</div><div class="metric-value muted-value">${value}</div><div class="track"></div></div>`;
 const percentBar = (label, value, color) => `<div><div class="metric-label">${label}</div><div class="metric-value">${value}%</div><div class="track"><div class="fill" style="--bar:${color};width:${value}%"></div></div></div>`;
 const percentPair = (p95, p99) => `${p95}% / ${p99}%`;
 const localDate = (seconds) => new Date(seconds * 1000).toLocaleString(locale());
@@ -164,6 +165,7 @@ function deviceCard(device) {
   const { metrics } = device;
   const disk = diskMain(metrics);
   const isExpanded = expanded.has(device.id);
+  const phone = metrics.deviceKind === 'phone';
   const subtitle = device.local
     ? t('device.localSubtitle', { os: metrics.osName, cores: metrics.cpuCount, uptime: uptime(metrics.uptimeSeconds) })
     : t('device.remoteSubtitle', { os: metrics.osName, seconds: Math.max(0, now() - device.lastSeen) });
@@ -172,10 +174,12 @@ function deviceCard(device) {
   const forget = !device.local && !device.online ? `<div class="details-actions"><button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">${t('device.forget')}</button></div>` : '';
   return `<article class="device-card ${device.online ? '' : 'offline'}">
     <div class="device-card-head" role="button" tabindex="0" data-device="${escapeHtml(device.id)}" aria-expanded="${isExpanded}">
-      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
+      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}${phone ? ` <span class="local-tag phone-tag">${t('device.phone')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
       <div class="device-status ${device.online ? 'on' : 'off'}">${device.online ? t('device.online') : t('device.offline')}</div>
     </div>
-    <div class="metrics">${percentBar(t('device.cpu'), metrics.cpuPercent, '#438be0')}${percentBar(t('device.ram'), metrics.ramPercent, '#7b68c9')}${percentBar(t('device.disk'), disk.percent, '#e4a33b')}</div>
+    <div class="metrics">${phone
+      ? (metrics.batteryPercent == null ? textMetric(t('device.battery'), '—') : percentBar(`${t('device.battery')}${metrics.batteryCharging ? ` · ${t('device.charging')}` : ''}`, metrics.batteryPercent, '#2e8b57'))
+      : percentBar(t('device.cpu'), metrics.cpuPercent, '#438be0')}${percentBar(t('device.ram'), metrics.ramPercent, '#7b68c9')}${percentBar(phone ? t('device.storageShort') : t('device.disk'), disk.percent, '#e4a33b')}</div>
     <div class="volume-summary">${escapeHtml(t('device.volumes', { count: metrics.disks.length, free: bytes(disk.totalBytes - disk.usedBytes), mount: disk.mountPoint || disk.name }))}</div>
     ${isExpanded ? `<div class="device-details"><div class="details-title">${t('device.recentActivity')}</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">${t('device.storage')}</div>${drives}<div class="details-title" style="margin-top:16px">${t('device.network')}</div><div class="network-details">${network}</div>${forget}</div>` : ''}
   </article>`;
@@ -226,7 +230,32 @@ async function refreshClients() {
   try { clients = await call('get_clients'); incidents = await call('get_active_incidents'); await refreshHistories(); render(); }
   catch (error) { if (auth.authenticated) showError(t('error.readClients', { error: errorText(error) })); }
 }
-async function loadToken() { try { $('#token').textContent = await call('get_pairing_token'); } catch { $('#token').textContent = t('pairing.unavailable'); } }
+async function loadToken() { try { $('#token').textContent = await call('get_pairing_token'); } catch { $('#token').textContent = t('pairing.unavailable'); } loadMobileAccess(); }
+let mobileAccess = null;
+function renderMobileAccess() {
+  if (!mobileAccess) return;
+  const { enabled, token, port } = mobileAccess;
+  $('#mobileState').textContent = enabled ? t('mobile.on') : t('mobile.off');
+  $('#mobileState').classList.toggle('event-muted', !enabled);
+  $('#mobileDetails').hidden = !enabled;
+  $('#mobileRegenerate').hidden = !enabled;
+  $('#mobileToggle').textContent = enabled ? t('mobile.disable') : t('mobile.enable');
+  $('#mobileToggle').className = enabled ? 'secondary-button' : 'primary-button';
+  $('#mobileToken').textContent = token;
+  const addresses = (localMetrics?.network.interfaces || []).filter((entry) => entry.ip.includes('.'));
+  $('#mobileAddress').innerHTML = addresses.length ? addresses.map((entry) => `<span class="address-chip">${escapeHtml(entry.ip)}:${port}</span>`).join('') : `<span class="address-chip">${t('pairing.noIpv4')}</span>`;
+}
+async function loadMobileAccess() { try { mobileAccess = await call('get_mobile_access'); renderMobileAccess(); } catch { /* the pairing code above already reports errors */ } }
+async function toggleMobileAccess() {
+  if (!mobileAccess) return;
+  try { await call('set_mobile_access', { enabled: !mobileAccess.enabled }); $('#mobileStatus').textContent = ''; await loadMobileAccess(); }
+  catch (error) { $('#mobileStatus').textContent = errorText(error); }
+}
+async function regenerateMobileToken() {
+  if (!window.confirm(t('mobile.regenerateConfirm'))) return;
+  try { mobileAccess.token = await call('regenerate_mobile_token'); renderMobileAccess(); $('#mobileStatus').textContent = t('mobile.regenerated'); }
+  catch (error) { $('#mobileStatus').textContent = errorText(error); }
+}
 async function forgetClient(deviceId) {
   if (!window.confirm(t('device.forgetConfirm'))) return;
   try { await call('forget_client', { deviceId }); expanded.delete(deviceId); await refreshClients(); }
@@ -320,6 +349,12 @@ $('#search').addEventListener('input', render);
 $('#copyToken').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('#token').textContent); $('#copyToken').textContent = t('pairing.copied'); setTimeout(() => ($('#copyToken').textContent = t('pairing.copy')), 1500); }
   catch { $('#copyToken').textContent = t('pairing.selectCode'); }
+});
+$('#mobileToggle').addEventListener('click', toggleMobileAccess);
+$('#mobileRegenerate').addEventListener('click', regenerateMobileToken);
+$('#copyMobileToken').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('#mobileToken').textContent); $('#copyMobileToken').textContent = t('pairing.copied'); setTimeout(() => ($('#copyMobileToken').textContent = t('pairing.copy')), 1500); }
+  catch { $('#copyMobileToken').textContent = t('pairing.selectCode'); }
 });
 $('#authForm').addEventListener('submit', submitAuth);
 $('#lockButton').addEventListener('click', lockConsole);

@@ -66,3 +66,12 @@ The admin application listens for client reports on TCP port `38741` and shows a
 The Linux client is in `client-linux/` (see [its README](client-linux/README.md)). It sends CPU, RAM, volumes, network status, IP/netmask/MAC and uptime every five seconds. It does not collect files or processes and does not scan the network. After 15 seconds without a report, the computer appears offline. An offline computer can be removed from its details (**Remove this computer from the list**); it reappears if it sends a new report.
 
 Each client is identified by its host name followed by a random ID stored locally: two PCs with the same name (cloned room) appear separately.
+
+## Phone app (Android)
+
+The Android app [Veille-Parc-Android](https://github.com/llenn-4726/Veille-Parc-Android) can show the fleet on a phone and send the phone's own measurements.
+
+- **Fleet view (read-only):** in **Pair a client**, click **Enable phone access**. Enter the address shown (`IP:38741`) and the **phone access code** in the app. This code is separate from the pairing code: the pairing code only lets a device send reports, it does not open the fleet view. Phone access is off by default, can be turned off at any time, and **New code** revokes the old one. Rejected codes are logged and counted like pairing codes.
+- **This phone as a client:** enter the pairing code in the app. The phone then appears as a card with a **PHONE** tag showing battery, RAM and storage. Android does not let apps read CPU usage, so phones raise no CPU alerts.
+
+The app talks to `GET /api/mobile/overview` on the same port, with `Authorization: Bearer <phone access code>`. It returns `403` while phone access is off and `401` for a wrong code. On success it returns JSON with `admin` (this computer's metrics), `clients` (same fields as the console), `incidents` and `offlineAfterSecs`. Reports may include the optional fields `deviceKind` (`"phone"`), `batteryPercent` and `batteryCharging`; computers do not send them. Like reports, this uses plain HTTP: keep it on the trusted local network.
