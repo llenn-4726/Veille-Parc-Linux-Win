@@ -52,6 +52,12 @@ Le dossier de configuration est `~/.config/fr.lycee.veilleparc/` sous Linux et `
 
 L'application lit le nom du PC, le système d'exploitation, l'occupation CPU/RAM, les volumes de disque (espace utilisé et restant), les adresses IP/masques/MAC des interfaces et le temps depuis le démarrage. Clique sur un PC pour développer ses détails : graphique CPU/RAM des 30 dernières minutes, stockage et réseau. La recherche accepte un nom de PC ou une adresse IP. Les postes déjà vus sont conservés dans `clients.json` et réapparaissent hors ligne au redémarrage de l'admin. Les informations locales sont actualisées toutes les quatre secondes.
 
+## Emplacements, inventaire et historique des incidents
+
+- **Emplacements :** ouvre un PC et clique sur **Modifier la fiche** pour le placer dans un emplacement (par exemple Salle 101, CDI, Administration). L'emplacement s'affiche à côté du nom du PC. Le menu **Tous les emplacements** filtre la liste des ordinateurs, les alertes et l'historique des incidents ; il propose aussi **Sans emplacement**.
+- **Fiche d'inventaire :** la même fenêtre enregistre le responsable ou le service, le n° d'inventaire, la date d'achat, la fin de garantie et des notes libres. Le PC développé affiche cette fiche. Une étiquette prévient quand la garantie se termine dans les 60 jours ou est déjà terminée. Les fiches sont conservées dans `devices.json`, avec des permissions privées sous Linux, et chaque modification est inscrite au journal.
+- **Historique des incidents :** sous les alertes actives, **Historique des incidents** liste les pannes et les incidents de performance passés sur 7 jours, 30 jours, 90 jours ou 12 mois. Il affiche le nombre d'incidents, le temps hors ligne, la durée moyenne et les incidents encore ouverts, puis un résumé par PC (fréquence des pannes, durée d'indisponibilité) et chaque incident avec sa pire valeur, sa durée et son issue (revenu à la normale, reconnecté, retiré de la liste, console redémarrée). Une panne commence au dernier rapport reçu. Les incidents sont conservés 12 mois dans `incident-history.json`. Le PC développé affiche aussi son nombre d'incidents et son temps hors ligne sur les 30 derniers jours.
+
 ## Journal, performances et alertes
 
 - **Journal des sessions :** connexions et déconnexions des clients, IP source, refus du code d'association, connexions administrateur et échecs de notification. Cinq refus du code depuis la même IP en une minute créent une alerte de sécurité. Le journal conserve les événements pendant 90 jours et affiche les 10 000 plus récents.

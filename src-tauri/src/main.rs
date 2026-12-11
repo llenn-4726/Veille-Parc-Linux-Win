@@ -2,6 +2,8 @@
 
 mod account;
 mod channels;
+mod history;
+mod inventory;
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use serde::{Deserialize, Serialize};
@@ -274,6 +276,17 @@ struct AdminState {
     prefs: Arc<Mutex<Preferences>>,
     auth: Arc<Mutex<account::AuthState>>,
     mobile: Arc<Mutex<MobileAccess>>,
+    profiles: Arc<Mutex<inventory::Profiles>>,
+    history: Arc<Mutex<history::History>>,
+}
+
+impl AdminState {
+    /// Runs a change on the incident history and saves it if the change reports `true`.
+    fn with_history(&self, change: impl FnOnce(&mut history::History) -> bool) {
+        if let Ok(mut history) = self.history.lock() {
+            if change(&mut history) { history.save(&self.config_dir, |path, bytes| write_private(path, bytes)); }
+        }
+    }
 }
 
 // ---------- Read-only access for the phone app ----------
@@ -325,6 +338,8 @@ struct MobileOverview {
     admin: LocalMetrics,
     clients: Vec<ClientSnapshot>,
     incidents: Vec<ActiveIncident>,
+    /// Location, owner and inventory details by device ID ("local" is the admin computer).
+    profiles: inventory::Profiles,
 }
 
 impl AdminState {
@@ -631,6 +646,13 @@ fn update_performance_incident(state: &AdminState, key: String, device_id: &str,
         } else { (false, false, ActiveIncident { key: key.clone(), kind: "performance".into(), device_id: device_id.into(), host_name: host_name.into(), metric: metric.into(), value, threshold, unit: unit.into(), started_at: timestamp }) }
     };
     if started {
+        state.with_history(|history| history.open(&key, "performance", device_id, host_name, metric, value, threshold, unit, incident.started_at));
+    } else if resolved {
+        state.with_history(|history| { history.update_peak(&key, value); history.close(&key, timestamp, "recovered") });
+    } else if value > threshold {
+        if let Ok(mut history) = state.history.lock() { history.update_peak(&key, value); }
+    }
+    if started {
         add_incident_event(state, "performance_alert", &incident, timestamp);
         let lang = state.lang(); let label = metric_label(&lang, metric);
         notify(state, "performance", &key, tr(&lang,
@@ -699,11 +721,13 @@ fn maintenance(state: &AdminState, now: u64) {
             if client.online && now.saturating_sub(client.last_seen) > OFFLINE_AFTER_SECS {
                 client.online = false;
                 state.clients_dirty.store(true, Ordering::SeqCst);
-                disconnected.push((id.clone(), client.metrics.host_name.clone(), client.source_ip.clone()));
+                disconnected.push((id.clone(), client.metrics.host_name.clone(), client.source_ip.clone(), client.last_seen));
             }
         }
     }
-    for (id, host, ip) in disconnected {
+    for (id, host, ip, last_seen) in disconnected {
+        // The outage starts at the last report, not when the timeout is noticed.
+        state.with_history(|history| history.open(&format!("offline:{id}"), "offline", &id, &host, "offline", 0.0, 0.0, "", last_seen));
         if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "client_disconnected", &id, &host, &ip, "detail.offlineTimeout", now); }
         let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host} is offline: no report received for more than 15 seconds."), format!("⚠️ Veille-Parc · {host} est hors ligne : aucun rapport reçu depuis plus de 15 secondes."));
         notify(state, "offline", &format!("offline:{id}"), message, false);
@@ -763,6 +787,37 @@ fn client_snapshots(state: &AdminState) -> Vec<ClientSnapshot> {
     // Ordre stable (l'ordre d'un HashMap change au gré des insertions et faisait sauter les cartes).
     list.sort_by(|a, b| a.metrics.host_name.to_lowercase().cmp(&b.metrics.host_name.to_lowercase()).then_with(|| a.device_id.cmp(&b.device_id)));
     list
+}
+
+// ---------- Inventory and incident history ----------
+
+#[tauri::command]
+fn get_device_profiles(state: tauri::State<'_, AdminState>) -> Result<inventory::Profiles, String> {
+    require_auth(&state)?;
+    Ok(state.profiles.lock().map(|profiles| profiles.clone()).unwrap_or_default())
+}
+
+#[tauri::command]
+fn save_device_profile(state: tauri::State<'_, AdminState>, device_id: String, host_name: String, profile: inventory::DeviceProfile) -> Result<inventory::DeviceProfile, String> {
+    require_auth(&state)?;
+    if device_id.trim().is_empty() || device_id.len() > 128 { return Err("error.clientGone".into()); }
+    let profile = inventory::validate(profile)?;
+    {
+        let mut profiles = state.profiles.lock().map_err(|_| "error.settingsSave".to_string())?;
+        if profile == inventory::DeviceProfile::default() { profiles.remove(&device_id); } else { profiles.insert(device_id.clone(), profile.clone()); }
+        inventory::save(&state.config_dir, &profiles, |path, bytes| write_private(path, bytes))?;
+    }
+    let host: String = host_name.chars().take(100).collect();
+    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "inventory_updated", &device_id, &host, "", "detail.inventoryUpdated", now_secs()); }
+    Ok(profile)
+}
+
+/// Incidents of the last `days` days (1–366), still-open ones included, newest first.
+#[tauri::command]
+fn get_incident_history(state: tauri::State<'_, AdminState>, days: Option<u64>) -> Result<Vec<history::IncidentRecord>, String> {
+    require_auth(&state)?;
+    let days = days.unwrap_or(30).clamp(1, 366);
+    Ok(state.history.lock().map(|history| history.recent(now_secs(), days * 86_400)).unwrap_or_default())
 }
 
 #[tauri::command]
@@ -836,6 +891,8 @@ fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Resu
     let Some(client) = removed else { return Err("error.clientGone".into()); };
     state.clients_dirty.store(true, Ordering::SeqCst);
     save_clients_if_dirty(&state);
+    let now = now_secs();
+    state.with_history(|history| history.close_device(&device_id, now, "forgotten"));
     if let Ok(mut data) = state.data.lock() {
         data.incidents.retain(|_, incident| incident.device_id != device_id);
         data.buckets.remove(&device_id);
@@ -1163,6 +1220,7 @@ fn mobile_overview(state: &AdminState, request: &tiny_http::Request, source_ip: 
         admin: collect_metrics(),
         clients: client_snapshots(state),
         incidents: state.data.lock().map(|data| data.incidents.values().cloned().collect()).unwrap_or_default(),
+        profiles: state.profiles.lock().map(|profiles| profiles.clone()).unwrap_or_default(),
     };
     match serde_json::to_string(&overview) { Ok(body) => (200, body), Err(_) => (500, r#"{"error":"unavailable"}"#.into()) }
 }
@@ -1217,6 +1275,13 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
                         }
                         clients.insert(report_device_id.clone(), ClientRecord { metrics: report.metrics.clone(), last_seen: now, online: true, source_ip: source_ip.clone() });
                         if should_log_connection { state.clients_dirty.store(true, Ordering::SeqCst); }
+                    }
+                    if was_reconnected {
+                        let key = format!("offline:{report_device_id}");
+                        state.with_history(|history| {
+                            if let Some((_, last_seen)) = &missed_disconnect { history.open(&key, "offline", &report_device_id, &host_name, "offline", 0.0, 0.0, "", *last_seen); }
+                            history.close(&key, now, "reconnected")
+                        });
                     }
                     if let Ok(mut data) = state.data.lock() {
                         if let Some((old_ip, _)) = &missed_disconnect {
@@ -1312,7 +1377,9 @@ fn main() {
             let data = Arc::new(Mutex::new(load_runtime(&config_dir, now)));
             let prefs = Arc::new(Mutex::new(load_preferences(&config_dir)));
             let mobile = Arc::new(Mutex::new(load_mobile_access(&config_dir)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile });
+            let profiles = Arc::new(Mutex::new(inventory::load(&config_dir)));
+            let history = Arc::new(Mutex::new(history::History::load(&config_dir, now)));
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history });
             start_receiver(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
@@ -1322,7 +1389,8 @@ fn main() {
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
             get_notification_settings, save_notification_settings, send_test_notification, test_channel, telegram_detect_chats,
             get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock,
-            get_mobile_access, set_mobile_access, regenerate_mobile_token
+            get_mobile_access, set_mobile_access, regenerate_mobile_token,
+            get_device_profiles, save_device_profile, get_incident_history
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -1372,7 +1440,41 @@ mod tests {
             prefs: Arc::new(Mutex::new(Preferences::default())),
             auth: Arc::new(Mutex::new(account::AuthState::default())),
             mobile: Arc::new(Mutex::new(MobileAccess::default())),
+            profiles: Arc::new(Mutex::new(HashMap::new())),
+            history: Arc::new(Mutex::new(history::History::default())),
         })
+    }
+
+    #[test]
+    fn outages_are_kept_in_the_history() {
+        let state = test_state();
+        let address = start_test_server(&state);
+        assert_eq!(post(address, &state.token, &report_body("pc-9", "PC9")), 200);
+        // The device stops reporting: the monitor marks it offline 20 s after its last report.
+        let last_seen = state.clients.lock().unwrap()["pc-9"].last_seen;
+        maintenance(&state, last_seen + 20);
+        {
+            let history = state.history.lock().unwrap();
+            let record = history.records.iter().find(|record| record.device_id == "pc-9").unwrap();
+            assert_eq!((record.kind.as_str(), record.started_at, record.ended_at), ("offline", last_seen, None));
+        }
+        assert_eq!(post(address, &state.token, &report_body("pc-9", "PC9")), 200);
+        let history = state.history.lock().unwrap();
+        let record = history.records.iter().find(|record| record.device_id == "pc-9").unwrap();
+        assert_eq!(record.resolution, "reconnected");
+        assert!(record.ended_at.is_some());
+        assert!(state.config_dir.join(history::HISTORY_FILE).exists());
+    }
+
+    #[test]
+    fn performance_incidents_are_kept_in_the_history() {
+        let state = test_state();
+        update_performance_incident(&state, "performance:pc:cpu".into(), "pc", "PC", "cpu", 90.0, 85.0, "%", 3, 1000);
+        update_performance_incident(&state, "performance:pc:cpu".into(), "pc", "PC", "cpu", 97.0, 85.0, "%", 3, 1060);
+        update_performance_incident(&state, "performance:pc:cpu".into(), "pc", "PC", "cpu", 40.0, 85.0, "%", 3, 1300);
+        let history = state.history.lock().unwrap();
+        let record = &history.records[0];
+        assert_eq!((record.peak, record.started_at, record.ended_at, record.resolution.as_str()), (97.0, 1000, Some(1300), "recovered"));
     }
 
     fn get(address: std::net::SocketAddr, path: &str, token: &str) -> (u16, String) {

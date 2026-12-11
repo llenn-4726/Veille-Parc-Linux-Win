@@ -52,6 +52,12 @@ The configuration folder is `~/.config/fr.lycee.veilleparc/` on Linux and `%APPD
 
 The application reads the PC name, operating system, CPU/RAM usage, disk volumes (used and free space), interface IP/netmask/MAC addresses and uptime. Click a PC to expand its details: CPU/RAM chart of the last 30 minutes, storage and network. Search accepts a PC name or an IP address. Computers already seen are kept in `clients.json` and reappear as offline when the admin app restarts. Local information is refreshed every four seconds.
 
+## Locations, inventory and incident history
+
+- **Locations:** open a PC and click **Edit details** to place it in a location (for example Room 101, Library, Office). The location appears next to the PC name. The **All locations** menu filters the computer list, the alerts and the incident history; it also offers **No location**.
+- **Inventory record:** the same dialog stores the owner or department, the inventory number, the purchase date, the end of warranty and free notes. The expanded PC shows this record. A tag warns when the warranty ends within 60 days or has expired. Records are kept in `devices.json`, with private permissions on Linux, and each change is written to the activity log.
+- **Incident history:** under the active alerts, **Incident history** lists past outages and performance incidents over 7 days, 30 days, 90 days or 12 months. It shows the number of incidents, the time offline, the mean duration and the incidents still open, then a summary per PC (how often it fails, how long it stays down) and every incident with its worst value, its duration and how it ended (back to normal, reconnected, removed from the list, console restarted). An outage starts at the last report received. Incidents are kept for 12 months in `incident-history.json`. The expanded PC also shows its count of incidents and its time offline over the last 30 days.
+
 ## Activity log, performance and alerts
 
 - **Activity log:** client connections and disconnections, source IP, rejected pairing codes, administrator sign-ins and notification failures. Five rejected codes from the same IP within a minute raise a security alert. The log keeps events for 90 days and shows the 10,000 most recent.

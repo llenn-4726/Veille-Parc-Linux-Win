@@ -1,4 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
+import { setupInventory } from './inventory.js';
+import { setupIncidents } from './incidents.js';
 import { setupChannels } from './channels.js';
 import { t, setLanguage, getLanguage, languages, locale, translateMessage, translateDetail, applyTranslations } from './i18n.js';
 
@@ -47,7 +49,7 @@ async function call(command, args) {
 // ---------- Language ----------
 
 function fillLanguageSelects() {
-  document.querySelectorAll('.language-select').forEach((select) => {
+  document.querySelectorAll('.language-select:not(.period-select)').forEach((select) => {
     select.innerHTML = languages.map((language) => `<option value="${language.code}">${language.label}</option>`).join('');
     select.value = getLanguage();
   });
@@ -61,7 +63,7 @@ async function changeLanguage(code) {
 function refreshDynamicText() {
   $('#pageTitle').textContent = t(titles[currentView] || titles.overview);
   if (!auth.authenticated) renderAuth();
-  else { renderAccount(); render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); }
+  else { inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); }
 }
 
 // ---------- Admin account ----------
@@ -97,7 +99,7 @@ async function openConsole() {
   document.body.classList.remove('locked');
   renderAccount();
   showView(currentView);
-  refreshLocal(); refreshClients(); loadToken();
+  refreshLocal(); refreshClients(); loadToken(); incidentsUi.refresh();
 }
 async function submitAuth(event) {
   event.preventDefault();
@@ -171,28 +173,28 @@ function deviceCard(device) {
     : t('device.remoteSubtitle', { os: metrics.osName, seconds: Math.max(0, now() - device.lastSeen) });
   const drives = metrics.disks.length ? metrics.disks.map((volume) => `<div class="detail-volume"><span><b>${escapeHtml(volume.mountPoint || volume.name)}</b><br>${escapeHtml(t('device.used', { used: bytes(volume.usedBytes), total: bytes(volume.totalBytes) }))}</span><span>${escapeHtml(t('device.left', { free: bytes(volume.totalBytes - volume.usedBytes) }))}</span></div>`).join('') : `<div class="detail-volume">${t('device.noVolume')}</div>`;
   const network = metrics.network.interfaces.length ? metrics.network.interfaces.map((address) => `<div class="network-item"><b>${escapeHtml(address.name)} · ${t('device.ip')}</b>${escapeHtml(address.ip)}</div><div class="network-item"><b>${t('device.netmask')}</b>${escapeHtml(address.netmask)}</div><div class="network-item"><b>${t('device.mac')}</b>${escapeHtml(address.mac)}</div>`).join('') : `<div class="network-item">${t('device.noInterface')}</div>`;
-  const forget = !device.local && !device.online ? `<div class="details-actions"><button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">${t('device.forget')}</button></div>` : '';
+  const forget = `<div class="details-actions"><button class="secondary-button" type="button" data-edit-inventory="${escapeHtml(device.id)}" data-host="${escapeHtml(metrics.hostName)}">${t('inventory.edit')}</button>${!device.local && !device.online ? `<button class="secondary-button" type="button" data-forget="${escapeHtml(device.id)}">${t('device.forget')}</button>` : ''}</div>`;
   return `<article class="device-card ${device.online ? '' : 'offline'}">
     <div class="device-card-head" role="button" tabindex="0" data-device="${escapeHtml(device.id)}" aria-expanded="${isExpanded}">
-      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}${phone ? ` <span class="local-tag phone-tag">${t('device.phone')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
+      <div><div class="device-title">${escapeHtml(metrics.hostName)}${device.local ? ` <span class="local-tag">${t('device.thisPc')}</span>` : ''}${inventory.headTags(device.id)}${phone ? ` <span class="local-tag phone-tag">${t('device.phone')}</span>` : ''}</div><div class="device-subtitle">${escapeHtml(subtitle)}</div></div>
       <div class="device-status ${device.online ? 'on' : 'off'}">${device.online ? t('device.online') : t('device.offline')}</div>
     </div>
     <div class="metrics">${phone
       ? (metrics.batteryPercent == null ? textMetric(t('device.battery'), '—') : percentBar(`${t('device.battery')}${metrics.batteryCharging ? ` · ${t('device.charging')}` : ''}`, metrics.batteryPercent, '#2e8b57'))
       : percentBar(t('device.cpu'), metrics.cpuPercent, '#438be0')}${percentBar(t('device.ram'), metrics.ramPercent, '#7b68c9')}${percentBar(phone ? t('device.storageShort') : t('device.disk'), disk.percent, '#e4a33b')}</div>
     <div class="volume-summary">${escapeHtml(t('device.volumes', { count: metrics.disks.length, free: bytes(disk.totalBytes - disk.usedBytes), mount: disk.mountPoint || disk.name }))}</div>
-    ${isExpanded ? `<div class="device-details"><div class="details-title">${t('device.recentActivity')}</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">${t('device.storage')}</div>${drives}<div class="details-title" style="margin-top:16px">${t('device.network')}</div><div class="network-details">${network}</div>${forget}</div>` : ''}
+    ${isExpanded ? `<div class="device-details"><div class="details-title">${t('device.recentActivity')}</div>${sparkline(device.local ? localHistory : histories.get(device.id))}<div class="details-title" style="margin-top:16px">${t('device.storage')}</div>${drives}<div class="details-title" style="margin-top:16px">${t('device.network')}</div><div class="network-details">${network}</div>${inventory.detailsHtml(device.id, incidentsUi.statsFor(device.id))}${forget}</div>` : ''}
   </article>`;
 }
 function alerts() {
   const items = [];
-  if (localMetrics && !localMetrics.network.connected) items.push({ name: localMetrics.hostName, message: t('alerts.adminNoNetwork'), age: t('alerts.now') });
-  for (const client of clients) if (!client.online) items.push({ name: client.metrics.hostName, message: t('alerts.silent', { seconds: Math.max(0, now() - client.lastSeen) }), age: t('alerts.toCheck') });
-  for (const incident of incidents) items.push({ name: incident.hostName, message: t('alerts.incident', { metric: t(`metric.${incident.metric}`), value: number(incident.value, 2), unit: incident.unit, duration: duration(Math.max(0, now() - incident.startedAt)) }), age: t('alerts.performance') });
+  if (localMetrics && !localMetrics.network.connected) items.push({ id: 'local', name: localMetrics.hostName, message: t('alerts.adminNoNetwork'), age: t('alerts.now') });
+  for (const client of clients) if (!client.online) items.push({ id: client.deviceId, name: client.metrics.hostName, message: t('alerts.silent', { seconds: Math.max(0, now() - client.lastSeen) }), age: t('alerts.toCheck') });
+  for (const incident of incidents) items.push({ id: incident.deviceId || 'local', name: incident.hostName, message: t('alerts.incident', { metric: t(`metric.${incident.metric}`), value: number(incident.value, 2), unit: incident.unit, duration: duration(Math.max(0, now() - incident.startedAt)) }), age: t('alerts.performance') });
   return items;
 }
-function renderAlerts(target) {
-  const items = alerts();
+function renderAlerts(target, filtered = false) {
+  const items = alerts().filter((item) => !filtered || inventory.matches(item.id));
   target.innerHTML = items.length ? items.map((item) => `<div class="alert-item"><span class="alert-symbol" aria-hidden="true"></span><div><b>${escapeHtml(item.name)}</b><br>${escapeHtml(item.message)}</div><span class="alert-time">${escapeHtml(item.age)}</span></div>`).join('') : `<div class="no-alerts">${t('alerts.none')}</div>`;
 }
 function render() {
@@ -204,9 +206,10 @@ function render() {
   $('#overviewDevices').innerHTML = devices.slice(0, 2).map(deviceCard).join('') || `<div class="empty-state">${t('overview.readingAdmin')}</div>`;
   const query = ($('#search')?.value || '').trim().toLocaleLowerCase();
   const matches = (device) => [device.metrics.hostName, device.sourceIp || '', ...device.metrics.network.interfaces.map((entry) => entry.ip)].some((value) => value.toLocaleLowerCase().includes(query));
-  const visible = devices.filter((device) => !query || matches(device));
+  const visible = devices.filter((device) => (!query || matches(device)) && inventory.matches(device.id));
   $('#allDevices').innerHTML = visible.map(deviceCard).join('') || `<div class="empty-state">${t('devices.noMatch')}</div>`;
-  renderAlerts($('#overviewAlerts')); renderAlerts($('#allAlerts'));
+  renderAlerts($('#overviewAlerts')); renderAlerts($('#allAlerts'), true);
+  if (currentView === 'alerts') incidentsUi.render();
   const addresses = (localMetrics?.network.interfaces || []).filter((entry) => /^\d{1,3}(\.\d{1,3}){3}$/.test(entry.ip));
   $('#serverAddresses').innerHTML = addresses.length ? addresses.map((entry) => `<span class="address-chip">${escapeHtml(entry.name)} · ${escapeHtml(entry.ip)}</span>`).join('') : `<span class="address-chip">${localMetrics ? t('pairing.noIpv4') : t('pairing.searching')}</span>`;
 }
@@ -227,7 +230,7 @@ async function refreshLocal() {
 }
 async function refreshClients() {
   if (!auth.authenticated) return;
-  try { clients = await call('get_clients'); incidents = await call('get_active_incidents'); await refreshHistories(); render(); }
+  try { clients = await call('get_clients'); incidents = await call('get_active_incidents'); await inventory.load(); await refreshHistories(); render(); }
   catch (error) { if (auth.authenticated) showError(t('error.readClients', { error: errorText(error) })); }
 }
 async function loadToken() { try { $('#token').textContent = await call('get_pairing_token'); } catch { $('#token').textContent = t('pairing.unavailable'); } loadMobileAccess(); }
@@ -292,6 +295,8 @@ async function refreshPerformance() {
 
 // ---------- Notifications ----------
 
+const inventory = setupInventory({ call, $, escapeHtml, onChange: () => { render(); incidentsUi.render(); } });
+const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory });
 let notificationSettings = null;
 const channelsUi = setupChannels({
   call,
@@ -331,6 +336,7 @@ function showView(name) {
   if (currentView === 'performance') refreshPerformance();
   if (currentView === 'notifications') loadNotificationSettings();
   if (currentView === 'pairing') loadToken();
+  if (currentView === 'alerts') incidentsUi.refresh();
 }
 function toggleDevice(id) { expanded.has(id) ? expanded.delete(id) : expanded.add(id); render(); refreshHistories().then(render); }
 
@@ -338,13 +344,14 @@ document.querySelectorAll('.nav-item').forEach((item) => item.addEventListener('
 document.querySelectorAll('[data-goto]').forEach((item) => item.addEventListener('click', () => showView(item.dataset.goto)));
 document.querySelectorAll('.device-grid').forEach((grid) => grid.addEventListener('click', (event) => {
   const forget = event.target.closest('[data-forget]'); if (forget) { forgetClient(forget.dataset.forget); return; }
+  const edit = event.target.closest('[data-edit-inventory]'); if (edit) { inventory.openEditor(edit.dataset.editInventory, edit.dataset.host); return; }
   const head = event.target.closest('[data-device]'); if (head) toggleDevice(head.dataset.device);
 }));
 document.querySelectorAll('.device-grid').forEach((grid) => grid.addEventListener('keydown', (event) => {
   const head = event.target.closest('[data-device]');
   if (head && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); toggleDevice(head.dataset.device); }
 }));
-document.querySelectorAll('.language-select').forEach((select) => select.addEventListener('change', () => changeLanguage(select.value)));
+document.querySelectorAll('.language-select:not(.period-select)').forEach((select) => select.addEventListener('change', () => changeLanguage(select.value)));
 $('#search').addEventListener('input', render);
 $('#copyToken').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('#token').textContent); $('#copyToken').textContent = t('pairing.copied'); setTimeout(() => ($('#copyToken').textContent = t('pairing.copy')), 1500); }
@@ -379,6 +386,7 @@ setInterval(() => {
   if (!auth.authenticated) return;
   if (currentView === 'audit') refreshAudit();
   if (currentView === 'performance') refreshPerformance();
+  incidentsUi.refresh();
   // Detects the automatic lock even when no polled command is running.
   call('get_clients').catch(() => {});
 }, 15000);
