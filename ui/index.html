@@ -68,13 +68,27 @@
         </section>
 
         <section class="view" id="view-devices">
-          <div class="view-intro"><div><h2 data-i18n="devices.title"></h2><p data-i18n="devices.subtitle"></p></div><input id="search" type="search" data-i18n-placeholder="devices.search" data-i18n-aria="devices.searchLabel" /></div>
+          <div class="view-intro"><div><h2 data-i18n="devices.title"></h2><p data-i18n="devices.subtitle"></p></div><div class="list-controls"><select class="group-filter" data-i18n-aria="groups.filterLabel"></select><input id="search" type="search" data-i18n-placeholder="devices.search" data-i18n-aria="devices.searchLabel" /></div></div>
           <div class="device-grid" id="allDevices"></div>
         </section>
 
         <section class="view" id="view-alerts">
-          <div class="view-intro"><div><h2 data-i18n="alerts.title"></h2><p data-i18n="alerts.subtitle"></p></div></div>
+          <div class="view-intro"><div><h2 data-i18n="alerts.title"></h2><p data-i18n="alerts.subtitle"></p></div><div class="list-controls"><select class="group-filter" data-i18n-aria="groups.filterLabel"></select></div></div>
           <div class="alert-list full-alert-list" id="allAlerts"></div>
+
+          <div class="section-heading alerts-heading">
+            <div><h2 data-i18n="incidents.title"></h2><p data-i18n="incidents.subtitle"></p></div>
+            <select id="incidentDays" class="language-select period-select" data-i18n-aria="incidents.periodLabel">
+              <option value="7" data-i18n="incidents.days7"></option><option value="30" selected data-i18n="incidents.days30"></option>
+              <option value="90" data-i18n="incidents.days90"></option><option value="366" data-i18n="incidents.days365"></option>
+            </select>
+          </div>
+          <div class="perf-summary incident-summary" id="incidentSummary"></div>
+          <h3 class="table-heading" data-i18n="incidents.byDevice"></h3>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="perf.computer"></th><th data-i18n="inventory.location"></th><th data-i18n="incidents.count"></th><th data-i18n="incidents.outages"></th><th data-i18n="incidents.downtime"></th><th data-i18n="incidents.mean"></th><th data-i18n="incidents.last"></th></tr></thead><tbody id="incidentDeviceRows"></tbody></table></div>
+          <h3 class="table-heading" data-i18n="incidents.all"></h3>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="incidents.start"></th><th data-i18n="perf.computer"></th><th data-i18n="inventory.location"></th><th data-i18n="incidents.type"></th><th data-i18n="incidents.peak"></th><th data-i18n="incidents.duration"></th><th data-i18n="incidents.resolution"></th></tr></thead><tbody id="incidentRows"></tbody></table></div>
+          <p class="retention-note" data-i18n="incidents.retention"></p>
         </section>
 
         <section class="view" id="view-pairing">
@@ -184,6 +198,27 @@
       </main>
     </div>
     <!-- Guided setup of one notification channel (Discord, WhatsApp…). -->
+    <dialog id="inventoryDialog" class="channel-dialog">
+      <form id="inventoryForm" autocomplete="off">
+        <div class="channel-dialog-head"><h3 id="inventoryTitle"></h3></div>
+        <p class="settings-help" data-i18n="inventory.dialogHelp"></p>
+        <div class="inventory-form">
+          <label class="setting-field"><span data-i18n="inventory.location"></span><input id="inventoryGroup" list="groupSuggestions" maxlength="60" data-i18n-placeholder="inventory.locationHint" /></label>
+          <label class="setting-field"><span data-i18n="inventory.owner"></span><input id="inventoryOwner" maxlength="80" data-i18n-placeholder="inventory.ownerHint" /></label>
+          <label class="setting-field"><span data-i18n="inventory.number"></span><input id="inventoryNumber" maxlength="40" /></label>
+          <label class="setting-field"><span data-i18n="inventory.purchase"></span><input id="inventoryPurchase" type="date" /></label>
+          <label class="setting-field"><span data-i18n="inventory.warranty"></span><input id="inventoryWarranty" type="date" /></label>
+        </div>
+        <label class="setting-field"><span data-i18n="inventory.notes"></span><textarea id="inventoryNotes" rows="4" maxlength="2000"></textarea></label>
+        <datalist id="groupSuggestions"></datalist>
+        <p id="inventoryStatus" class="channel-status status-error" role="status"></p>
+        <div class="settings-actions">
+          <button class="primary-button" type="submit" data-i18n="inventory.save"></button>
+          <button class="secondary-button" type="button" id="inventoryCancel" data-i18n="channel.cancel"></button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="channelDialog" class="channel-dialog">
       <form id="channelForm" autocomplete="off">
         <div class="channel-dialog-head"><span id="channelDialogIcon"></span><h3 id="channelDialogTitle"></h3></div>
