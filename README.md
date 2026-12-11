@@ -1,5 +1,7 @@
 # Veille-Parc
 
+<img width="1254" height="1254" alt="Logo éco-tech _ planète terminale et arbres" src="https://github.com/user-attachments/assets/06af23d5-8e4d-4eef-a8d6-c2c397ae7e45" />
+
 Application de bureau multiplateforme pour le projet de supervision du parc informatique du lycée. L'application utilise une fenêtre native Tauri 2, une interface JavaScript et un lanceur Rust.
 
 ## Préparer l'environnement
