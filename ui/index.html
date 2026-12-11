@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,97 +7,162 @@
     <title>Veille-Parc · Admin</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
-  <body>
-    <div class="app-layout">
+  <body class="locked">
+    <!-- Sign-in / account creation. Shown until an admin session is open. -->
+    <div id="authScreen" class="auth-screen">
+      <div class="auth-card">
+        <div class="auth-top">
+          <div class="brand auth-brand"><div class="brand-mark">V</div><div><strong>Veille-Parc</strong><small data-i18n="brand.console">ADMIN CONSOLE</small></div></div>
+          <label class="language-picker"><span data-i18n="language.label">Language</span><select class="language-select" data-i18n-aria="language.label"></select></label>
+        </div>
+        <h1 id="authTitle"></h1>
+        <p id="authIntro" class="auth-intro"></p>
+        <form id="authForm" class="auth-form" autocomplete="off">
+          <label class="setting-field"><span data-i18n="auth.username">Username</span><input id="authUsername" autocomplete="username" required maxlength="32" /></label>
+          <label class="setting-field"><span data-i18n="auth.password">Password</span><input id="authPassword" type="password" autocomplete="current-password" required /></label>
+          <label class="setting-field" id="authConfirmField"><span data-i18n="auth.confirmPassword">Confirm password</span><input id="authConfirm" type="password" autocomplete="new-password" /></label>
+          <p id="authRule" class="settings-help" data-i18n="auth.passwordRule">At least 8 characters.</p>
+          <button class="primary-button auth-submit" id="authSubmit" type="submit"></button>
+          <p id="authStatus" class="status-error" role="alert"></p>
+        </form>
+        <p id="authForgotten" class="auth-forgotten" data-i18n="auth.forgotten"></p>
+      </div>
+    </div>
+
+    <div class="app-layout" id="appLayout">
       <aside class="sidebar">
-        <div class="brand"><div class="brand-mark">V</div><div><strong>Veille-Parc</strong><small>CONSOLE ADMIN</small></div></div>
-        <div class="nav-label">ESPACE DE TRAVAIL</div>
-        <nav class="nav-menu" aria-label="Menu principal">
-          <button class="nav-item active" data-view="overview"><span>▦</span>Vue d’ensemble</button>
-          <button class="nav-item" data-view="devices"><span>▣</span>Ordinateurs <b id="menuDeviceCount">1</b></button>
-          <button class="nav-item" data-view="alerts"><span>♧</span>Alertes <b id="menuAlertCount" class="alert-count">0</b></button>
-          <button class="nav-item" data-view="pairing"><span>⌘</span>Associer un client</button>
-          <button class="nav-item" data-view="audit"><span>≡</span>Journal</button>
-          <button class="nav-item" data-view="performance"><span>◷</span>Performances</button>
-          <button class="nav-item" data-view="notifications"><span>♢</span>Notifications</button>
+        <div class="brand"><div class="brand-mark">V</div><div><strong>Veille-Parc</strong><small data-i18n="brand.console">ADMIN CONSOLE</small></div></div>
+        <div class="nav-label" data-i18n="nav.workspace">WORKSPACE</div>
+        <nav class="nav-menu" data-i18n-aria="nav.main">
+          <button class="nav-item active" data-view="overview"><span>▦</span><i data-i18n="nav.overview">Overview</i></button>
+          <button class="nav-item" data-view="devices"><span>▣</span><i data-i18n="nav.devices">Computers</i> <b id="menuDeviceCount">1</b></button>
+          <button class="nav-item" data-view="alerts"><span>♧</span><i data-i18n="nav.alerts">Alerts</i> <b id="menuAlertCount" class="alert-count">0</b></button>
+          <button class="nav-item" data-view="pairing"><span>⌘</span><i data-i18n="nav.pairing">Pair a client</i></button>
+          <button class="nav-item" data-view="audit"><span>≡</span><i data-i18n="nav.audit">Activity log</i></button>
+          <button class="nav-item" data-view="performance"><span>◷</span><i data-i18n="nav.performance">Performance</i></button>
+          <button class="nav-item" data-view="notifications"><span>♢</span><i data-i18n="nav.notifications">Notifications</i></button>
+          <button class="nav-item" data-view="settings"><span>⚙</span><i data-i18n="nav.settings">Settings</i></button>
         </nav>
-        <div class="sidebar-footer"><div class="connection-dot"></div><span>Serveur local actif</span><small>TCP · 38741</small></div>
+        <div class="sidebar-account">
+          <span id="sidebarUser"></span>
+          <button class="lock-button" id="lockButton" type="button" data-i18n="sidebar.lock">Lock</button>
+        </div>
+        <div class="sidebar-footer"><div class="connection-dot"></div><span data-i18n="sidebar.serverActive">Local server running</span><small>TCP · 38741</small></div>
       </aside>
       <main class="main-area">
-        <header class="topbar"><div><div class="eyebrow">LYCÉE SAINTE LOUISE DE MARILLAC</div><h1 id="pageTitle">Vue d’ensemble</h1></div><div class="top-status"><span></span>SUPERVISION ACTIVE</div></header>
+        <header class="topbar"><div><div class="eyebrow">LYCÉE SAINTE LOUISE DE MARILLAC</div><h1 id="pageTitle"></h1></div><div class="top-status"><span></span><i data-i18n="top.status">MONITORING ACTIVE</i></div></header>
         <div id="error" class="error" hidden></div>
+
         <section class="view active" id="view-overview">
-          <div class="welcome"><div><h2>Bonjour 👋</h2><p>État actuel des ordinateurs supervisés.</p></div><div class="updated" id="updated">Actualisation…</div></div>
+          <div class="welcome"><div><h2 id="helloTitle"></h2><p data-i18n="overview.subtitle"></p></div><div class="updated" id="updated"></div></div>
           <div class="stats">
-            <article class="stat"><div class="stat-top"><span class="stat-icon blue-bg">▣</span><span class="stat-label">ORDINATEURS SUIVIS</span></div><div class="stat-value" id="total">—</div><div class="stat-note">Ce PC et les clients associés</div></article>
-            <article class="stat"><div class="stat-top"><span class="stat-icon green-bg">✓</span><span class="stat-label">EN LIGNE</span></div><div class="stat-value green" id="online">—</div><div class="stat-note">Rapport récent reçu</div></article>
-            <article class="stat"><div class="stat-top"><span class="stat-icon red-bg">!</span><span class="stat-label">HORS LIGNE / ALERTES</span></div><div class="stat-value red" id="offline">—</div><div class="stat-note">À vérifier</div></article>
+            <article class="stat"><div class="stat-top"><span class="stat-icon blue-bg">▣</span><span class="stat-label" data-i18n="overview.tracked"></span></div><div class="stat-value" id="total">—</div><div class="stat-note" data-i18n="overview.trackedNote"></div></article>
+            <article class="stat"><div class="stat-top"><span class="stat-icon green-bg">✓</span><span class="stat-label" data-i18n="overview.online"></span></div><div class="stat-value green" id="online">—</div><div class="stat-note" data-i18n="overview.onlineNote"></div></article>
+            <article class="stat"><div class="stat-top"><span class="stat-icon red-bg">!</span><span class="stat-label" data-i18n="overview.offline"></span></div><div class="stat-value red" id="offline">—</div><div class="stat-note" data-i18n="overview.offlineNote"></div></article>
           </div>
-          <div class="section-heading"><div><h2>Ordinateurs</h2><p>Une fiche par machine ; clique pour les détails.</p></div><button class="link-button" data-goto="devices">Voir tout →</button></div>
+          <div class="section-heading"><div><h2 data-i18n="overview.computers"></h2><p data-i18n="overview.computersHint"></p></div><button class="link-button" data-goto="devices" data-i18n="overview.seeAll"></button></div>
           <div class="device-grid" id="overviewDevices"></div>
-          <div class="section-heading alerts-heading"><div><h2>Alertes récentes</h2><p>Déconnexions détectées.</p></div><button class="link-button" data-goto="alerts">Toutes les alertes →</button></div>
+          <div class="section-heading alerts-heading"><div><h2 data-i18n="overview.recentAlerts"></h2><p data-i18n="overview.recentAlertsHint"></p></div><button class="link-button" data-goto="alerts" data-i18n="overview.allAlerts"></button></div>
           <div class="alert-list" id="overviewAlerts"></div>
         </section>
+
         <section class="view" id="view-devices">
-          <div class="view-intro"><div><h2>Parc informatique</h2><p>Les ordinateurs clients apparaissent après leur association.</p></div><input id="search" type="search" placeholder="Rechercher un nom ou une adresse IP…" aria-label="Rechercher un ordinateur" /></div>
+          <div class="view-intro"><div><h2 data-i18n="devices.title"></h2><p data-i18n="devices.subtitle"></p></div><input id="search" type="search" data-i18n-placeholder="devices.search" data-i18n-aria="devices.searchLabel" /></div>
           <div class="device-grid" id="allDevices"></div>
         </section>
+
         <section class="view" id="view-alerts">
-          <div class="view-intro"><div><h2>Centre d’alertes</h2><p>Déconnexion du réseau local ou client silencieux.</p></div></div>
+          <div class="view-intro"><div><h2 data-i18n="alerts.title"></h2><p data-i18n="alerts.subtitle"></p></div></div>
           <div class="alert-list full-alert-list" id="allAlerts"></div>
         </section>
+
         <section class="view" id="view-pairing">
-          <div class="view-intro"><div><h2>Associer un client Linux</h2><p>Utilise ces informations dans la fenêtre du client Veille-Parc.</p></div></div>
-          <div class="pairing-card"><div class="pairing-step"><span>1</span><div><h3>Adresse IP de ce serveur</h3><p>Choisis l’adresse du réseau local partagé avec le PC client.</p><div id="serverAddresses" class="address-list">Recherche…</div></div></div><div class="pairing-step"><span>2</span><div><h3>Code d’association</h3><p>Garde ce code privé ; le client en a besoin pour envoyer ses mesures.</p><div class="token-row"><code id="token">Chargement…</code><button id="copyToken" type="button">Copier le code</button></div></div></div><div class="pairing-step"><span>3</span><div><h3>Autoriser le port sur le pare-feu</h3><p>Sur le serveur, autorise TCP 38741 uniquement sur le réseau local de confiance. Le client transmet ses mesures toutes les 5 secondes.</p></div></div></div>
-          <div class="security-note"><strong>Réseau local uniquement</strong><p>Les rapports utilisent HTTP avec le code d’association. N’expose pas le port 38741 à Internet ou à un réseau public.</p></div>
-        </section>
-        <section class="view" id="view-audit">
-          <div class="view-intro"><div><h2>Journal des sessions</h2><p>Connexions, déconnexions, refus du code d’association et notifications.</p></div><button class="secondary-button" id="refreshAudit" type="button">Actualiser</button></div>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>DATE / HEURE</th><th>ÉVÉNEMENT</th><th>ORDINATEUR / SOURCE</th><th>ADRESSE IP</th><th>DÉTAIL</th></tr></thead><tbody id="auditRows"><tr><td colspan="5" class="table-empty">Chargement du journal…</td></tr></tbody></table></div>
-          <p class="retention-note">Le journal local conserve les événements récents jusqu’à 90 jours. Les échecs de code répétés depuis une même IP déclenchent une alerte de sécurité.</p>
-        </section>
-        <section class="view" id="view-performance">
-          <div class="view-intro"><div><h2>Métriques de performance</h2><p>Percentiles et erreurs calculés sur les 5 dernières minutes.</p></div><button class="secondary-button" id="refreshPerformance" type="button">Actualiser</button></div>
-          <div class="perf-summary">
-            <article><span>LATENCE P95 DU RÉCEPTEUR</span><strong id="apiP95">—</strong><small>Traitement du rapport client</small></article>
-            <article><span>LATENCE P99 DU RÉCEPTEUR</span><strong id="apiP99">—</strong><small>Traitement du rapport client</small></article>
-            <article><span>DÉBIT MOYEN</span><strong id="apiRate">—</strong><small>Rapports et requêtes / seconde</small></article>
-            <article><span>TAUX D’ERREUR HTTP</span><strong id="apiErrors">—</strong><small><span id="apiErrorCounts">4xx — · 5xx —</span></small></article>
+          <div class="view-intro"><div><h2 data-i18n="pairing.title"></h2><p data-i18n="pairing.subtitle"></p></div></div>
+          <div class="pairing-card">
+            <div class="pairing-step"><span>1</span><div><h3 data-i18n="pairing.step1"></h3><p data-i18n="pairing.step1Hint"></p><div id="serverAddresses" class="address-list"></div></div></div>
+            <div class="pairing-step"><span>2</span><div><h3 data-i18n="pairing.step2"></h3><p data-i18n="pairing.step2Hint"></p><div class="token-row"><code id="token"></code><button id="copyToken" type="button" data-i18n="pairing.copy"></button></div></div></div>
+            <div class="pairing-step"><span>3</span><div><h3 data-i18n="pairing.step3"></h3><p data-i18n="pairing.step3Hint"></p></div></div>
           </div>
-          <h3 class="table-heading">Ressources par ordinateur</h3>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>ORDINATEUR</th><th>VERSION ADMIN</th><th>CPU P95 / P99</th><th>RAM P95 / P99</th><th>DISQUE P95 / P99</th><th>RÉCEPTION P95 / P99</th><th>ÉCHANTILLONS</th></tr></thead><tbody id="performanceRows"><tr><td colspan="7" class="table-empty">Aucune mesure reçue.</td></tr></tbody></table></div>
-          <h3 class="table-heading">Historique agrégé · 15 minutes</h3>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>PÉRIODE</th><th>ORDINATEUR</th><th>CPU P95 / P99</th><th>RAM P95 / P99</th><th>DISQUE P95 / P99</th><th>RAPPORTS</th></tr></thead><tbody id="aggregateRows"><tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr></tbody></table></div>
-          <h3 class="table-heading">Historique du récepteur HTTP · 15 minutes</h3>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>PÉRIODE</th><th>ROUTE</th><th>REQUÊTES</th><th>4xx / 5xx</th><th>TAUX D’ERREUR</th><th>LATENCE P95 / P99</th></tr></thead><tbody id="serverAggregateRows"><tr><td colspan="6" class="table-empty">Les agrégats apparaîtront après le premier quart d’heure.</td></tr></tbody></table></div>
-          <h3 class="table-heading">Requêtes récentes · identifiants de trace</h3>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>DATE / HEURE</th><th>ROUTE</th><th>HTTP</th><th>DURÉE</th><th>TRACE ID</th></tr></thead><tbody id="recentRequestRows"><tr><td colspan="5" class="table-empty">Aucune requête récente.</td></tr></tbody></table></div>
-          <p class="retention-note">Mesures brutes : 24 h. Agrégats : 30 jours. Les percentiles CPU/RAM/disque décrivent les postes clients ; la latence P95/P99 correspond au traitement local du rapport reçu.</p>
+          <div class="security-note"><strong data-i18n="pairing.lanOnly"></strong><p data-i18n="pairing.lanOnlyHint"></p></div>
         </section>
+
+        <section class="view" id="view-audit">
+          <div class="view-intro"><div><h2 data-i18n="audit.title"></h2><p data-i18n="audit.subtitle"></p></div><button class="secondary-button" id="refreshAudit" type="button" data-i18n="audit.refresh"></button></div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="audit.date"></th><th data-i18n="audit.event"></th><th data-i18n="audit.source"></th><th data-i18n="audit.ip"></th><th data-i18n="audit.detail"></th></tr></thead><tbody id="auditRows"><tr><td colspan="5" class="table-empty" data-i18n="audit.loading"></td></tr></tbody></table></div>
+          <p class="retention-note" data-i18n="audit.retention"></p>
+        </section>
+
+        <section class="view" id="view-performance">
+          <div class="view-intro"><div><h2 data-i18n="perf.title"></h2><p data-i18n="perf.subtitle"></p></div><button class="secondary-button" id="refreshPerformance" type="button" data-i18n="audit.refresh"></button></div>
+          <div class="perf-summary">
+            <article><span data-i18n="perf.p95"></span><strong id="apiP95">—</strong><small data-i18n="perf.latencyHint"></small></article>
+            <article><span data-i18n="perf.p99"></span><strong id="apiP99">—</strong><small data-i18n="perf.latencyHint"></small></article>
+            <article><span data-i18n="perf.rate"></span><strong id="apiRate">—</strong><small id="apiRateWindow" data-i18n="perf.rateHint"></small></article>
+            <article><span data-i18n="perf.errors"></span><strong id="apiErrors">—</strong><small><span id="apiErrorCounts">4xx — · 5xx —</span></small></article>
+          </div>
+          <h3 class="table-heading" data-i18n="perf.perComputer"></h3>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="perf.computer"></th><th data-i18n="perf.version"></th><th data-i18n="perf.cpu"></th><th data-i18n="perf.ram"></th><th data-i18n="perf.disk"></th><th data-i18n="perf.ingest"></th><th data-i18n="perf.samples"></th></tr></thead><tbody id="performanceRows"><tr><td colspan="7" class="table-empty" data-i18n="perf.noSamples"></td></tr></tbody></table></div>
+          <h3 class="table-heading" data-i18n="perf.aggregates"></h3>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="perf.period"></th><th data-i18n="perf.computer"></th><th data-i18n="perf.cpu"></th><th data-i18n="perf.ram"></th><th data-i18n="perf.disk"></th><th data-i18n="perf.reports"></th></tr></thead><tbody id="aggregateRows"><tr><td colspan="6" class="table-empty" data-i18n="perf.aggregatesSoon"></td></tr></tbody></table></div>
+          <h3 class="table-heading" data-i18n="perf.receiverHistory"></h3>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="perf.period"></th><th data-i18n="perf.route"></th><th data-i18n="perf.requests"></th><th>4xx / 5xx</th><th data-i18n="perf.errorRate"></th><th data-i18n="perf.latency"></th></tr></thead><tbody id="serverAggregateRows"><tr><td colspan="6" class="table-empty" data-i18n="perf.aggregatesSoon"></td></tr></tbody></table></div>
+          <h3 class="table-heading" data-i18n="perf.recent"></h3>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="audit.date"></th><th data-i18n="perf.route"></th><th>HTTP</th><th data-i18n="perf.duration"></th><th data-i18n="perf.traceId"></th></tr></thead><tbody id="recentRequestRows"><tr><td colspan="5" class="table-empty" data-i18n="perf.noRequests"></td></tr></tbody></table></div>
+          <p class="retention-note" data-i18n="perf.retention"></p>
+        </section>
+
         <section class="view" id="view-notifications">
-          <div class="view-intro"><div><h2>Règles et notifications</h2><p>Canaux webhook routés selon le type d’incident.</p></div></div>
+          <div class="view-intro"><div><h2 data-i18n="notif.title"></h2><p data-i18n="notif.subtitle"></p></div></div>
           <form id="settingsForm" class="settings-card">
-            <h3>Canaux de notification</h3>
-            <p class="settings-help">Les URL de webhook restent sur ce PC dans le dossier privé de configuration Veille-Parc. Discord et les webhooks Slack compatibles sont pris en charge.</p>
-            <label class="setting-field">Sécurité · échecs d’association répétés<input id="securityWebhook" type="url" placeholder="https://…" autocomplete="off" /></label>
-            <label class="setting-field">Postes hors ligne<input id="offlineWebhook" type="url" placeholder="https://…" autocomplete="off" /></label>
-            <label class="setting-field">Performances et résolution d’incident<input id="performanceWebhook" type="url" placeholder="https://…" autocomplete="off" /></label>
-            <h3>Seuils et anti-spam</h3>
+            <h3 data-i18n="notif.channels"></h3>
+            <p class="settings-help" data-i18n="notif.channelsHelp"></p>
+            <label class="setting-field"><span data-i18n="notif.security"></span><input id="securityWebhook" type="url" placeholder="https://…" autocomplete="off" /></label>
+            <label class="setting-field"><span data-i18n="notif.offline"></span><input id="offlineWebhook" type="url" placeholder="https://…" autocomplete="off" /></label>
+            <label class="setting-field"><span data-i18n="notif.performance"></span><input id="performanceWebhook" type="url" placeholder="https://…" autocomplete="off" /></label>
+            <h3 data-i18n="notif.thresholds"></h3>
             <div class="settings-grid">
-              <label class="setting-field">CPU · seuil P95 (%)<input id="cpuThreshold" type="number" min="1" max="100" /></label>
-              <label class="setting-field">RAM · seuil P95 (%)<input id="ramThreshold" type="number" min="1" max="100" /></label>
-              <label class="setting-field">Disque · seuil P95 (%)<input id="diskThreshold" type="number" min="1" max="100" /></label>
-              <label class="setting-field">Récepteur HTTP · latence P95 (ms)<input id="apiLatencyThreshold" type="number" min="1" max="60000" /></label>
-              <label class="setting-field">Récepteur HTTP · erreurs (%)<input id="errorRateThreshold" type="number" min="0.1" max="100" step="0.1" /></label>
-              <label class="setting-field">Durée avant alerte (minutes)<input id="sustainMinutes" type="number" min="1" max="15" /></label>
-              <label class="setting-field">Durée du taux d’erreur (minutes)<input id="errorSustainMinutes" type="number" min="1" max="15" /></label>
-              <label class="setting-field">Cooldown entre alertes (secondes)<input id="cooldownSeconds" type="number" min="60" max="3600" step="60" /></label>
+              <label class="setting-field"><span data-i18n="notif.cpu"></span><input id="cpuThreshold" type="number" min="1" max="100" /></label>
+              <label class="setting-field"><span data-i18n="notif.ram"></span><input id="ramThreshold" type="number" min="1" max="100" /></label>
+              <label class="setting-field"><span data-i18n="notif.disk"></span><input id="diskThreshold" type="number" min="1" max="100" /></label>
+              <label class="setting-field"><span data-i18n="notif.latency"></span><input id="apiLatencyThreshold" type="number" min="1" max="60000" /></label>
+              <label class="setting-field"><span data-i18n="notif.errorRate"></span><input id="errorRateThreshold" type="number" min="0.1" max="100" step="0.1" /></label>
+              <label class="setting-field"><span data-i18n="notif.sustain"></span><input id="sustainMinutes" type="number" min="1" max="15" /></label>
+              <label class="setting-field"><span data-i18n="notif.errorSustain"></span><input id="errorSustainMinutes" type="number" min="1" max="15" /></label>
+              <label class="setting-field"><span data-i18n="notif.cooldown"></span><input id="cooldownSeconds" type="number" min="60" max="3600" step="60" /></label>
             </div>
-            <div class="settings-actions"><button class="primary-button" type="submit">Enregistrer les réglages</button><button class="secondary-button" id="testNotifications" type="button">Envoyer un test</button><span id="settingsStatus" role="status"></span></div>
+            <div class="settings-actions"><button class="primary-button" type="submit" data-i18n="notif.save"></button><button class="secondary-button" id="testNotifications" type="button" data-i18n="notif.test"></button><span id="settingsStatus" role="status"></span></div>
           </form>
-          <div class="security-note"><strong>Ce que collecte le journal</strong><p>Veille-Parc n’a pas de comptes utilisateurs. Il trace les sessions des postes clients, l’adresse IP locale fournie par la connexion, les refus du code d’association et les mesures de performance. Il ne collecte ni position géographique, ni user-agent, ni contenu de fichiers.</p></div>
+          <div class="security-note"><strong data-i18n="notif.privacy"></strong><p data-i18n="notif.privacyHint"></p></div>
         </section>
-        <footer>Veille-Parc · Prototype de supervision · actualisation toutes les 4 secondes</footer>
+
+        <section class="view" id="view-settings">
+          <div class="view-intro"><div><h2 data-i18n="settings.title"></h2><p data-i18n="settings.subtitle"></p></div></div>
+          <div class="settings-card">
+            <h3 data-i18n="settings.languageTitle"></h3>
+            <p class="settings-help" data-i18n="settings.languageHelp"></p>
+            <select class="language-select settings-select" data-i18n-aria="language.label"></select>
+
+            <h3 data-i18n="settings.lockTitle"></h3>
+            <p class="settings-help" data-i18n="settings.lockHelp"></p>
+            <form id="lockForm" class="inline-form">
+              <label class="setting-field"><span data-i18n="settings.lockMinutes"></span><input id="autoLockMinutes" type="number" min="0" max="240" required /></label>
+              <button class="secondary-button" type="submit" data-i18n="settings.lockSave"></button>
+              <span id="lockStatus" role="status"></span>
+            </form>
+
+            <h3 data-i18n="settings.accountTitle"></h3>
+            <p class="settings-help" id="accountHelp"></p>
+            <form id="passwordForm" autocomplete="off">
+              <div class="settings-grid">
+                <label class="setting-field"><span data-i18n="settings.currentPassword"></span><input id="currentPassword" type="password" autocomplete="current-password" required /></label>
+                <label class="setting-field"><span data-i18n="settings.newPassword"></span><input id="newPassword" type="password" autocomplete="new-password" required /></label>
+                <label class="setting-field"><span data-i18n="settings.confirmPassword"></span><input id="confirmNewPassword" type="password" autocomplete="new-password" required /></label>
+              </div>
+              <div class="settings-actions"><button class="primary-button" type="submit" data-i18n="settings.changePassword"></button><button class="secondary-button" id="signOutButton" type="button" data-i18n="settings.signOut"></button><span id="passwordStatus" role="status"></span></div>
+            </form>
+          </div>
+        </section>
+        <footer data-i18n="footer"></footer>
       </main>
     </div>
     <script type="module" src="/main.js"></script>
