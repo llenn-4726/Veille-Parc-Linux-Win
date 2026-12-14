@@ -1,4 +1,10 @@
-# Copie ce fichier en client.conf puis complète ces deux valeurs.
+# Copy this file to client.conf and fill in the first two values.
 server_ip=192.168.1.10
-token=COLLER_LE_CODE_AFFICHE_DANS_VEILLE_PARC
+token=PASTE_THE_CODE_SHOWN_IN_VEILLE_PARC
 port=38741
+# HTTPS (client 0.4 and console 0.4 or later). check_code is shown in the console under
+# Pair a client: with it, only the console's own certificate is accepted. Without it, the first
+# certificate seen is trusted. fingerprint is filled in by the client after the first report.
+tls_port=38742
+check_code=
+fingerprint=

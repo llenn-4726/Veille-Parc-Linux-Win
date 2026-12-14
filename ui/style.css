@@ -617,3 +617,6 @@ body.gated .gate-hide { display: none !important; }
 .retention-row .retention-note { margin: 0 0 10px; flex: 1 1 320px; }
 .backup-card { margin-top: 14px; }
 .backup-card input[type="file"] { padding: 7px 10px; }
+.secure-reports { margin-top: 16px; }
+.secure-reports .mobile-head > div { flex: 1; }
+.secure-reports code.fingerprint { display: block; font-size: 11px; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }

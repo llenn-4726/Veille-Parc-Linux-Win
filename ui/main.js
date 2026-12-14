@@ -77,7 +77,7 @@ async function changeLanguage(code) {
 function refreshDynamicText() {
   $('#pageTitle').textContent = t(titles[currentView] || titles.overview);
   if (!auth.authenticated) renderAuth();
-  else { applyRole(); usersUi.render(); inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); auditUi.render(); if (currentView === 'performance') refreshPerformance(); kpiUi.render(); }
+  else { applyRole(); usersUi.render(); inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); auditUi.render(); renderReportSecurity(); if (currentView === 'performance') refreshPerformance(); kpiUi.render(); }
 }
 
 // ---------- Admin account ----------
@@ -316,7 +316,33 @@ async function refreshClients() {
 async function loadToken() {
   if (!hasRole('technician')) return;
   try { $('#token').textContent = await call('get_pairing_token'); } catch { $('#token').textContent = t('pairing.unavailable'); }
+  loadReportSecurity();
   if (hasRole('admin')) loadMobileAccess();
+}
+let reportSecurity = null;
+async function loadReportSecurity() {
+  try { reportSecurity = await call('get_report_security'); } catch { reportSecurity = null; }
+  renderReportSecurity();
+}
+function renderReportSecurity() {
+  const security = reportSecurity;
+  $('#secureReports').hidden = !security?.tlsPort;
+  if (!security?.tlsPort) return;
+  $('#secureState').textContent = security.requireHttps ? t('secure.required') : t('secure.optional');
+  $('#secureState').classList.toggle('event-muted', !security.requireHttps);
+  $('#securePort').textContent = `TCP ${security.tlsPort}`;
+  $('#secureCheckCode').textContent = security.checkCode;
+  // Four lines of eight bytes, like the phone section.
+  $('#secureFingerprint').textContent = security.fingerprint.split(':').reduce((lines, byte, index) => { if (index % 8 === 0) lines.push([]); lines[lines.length - 1].push(byte); return lines; }, []).map((line) => line.join(':')).join('\n');
+  $('#securePlain').textContent = security.plainHttpClients ? t('secure.plainCount', { count: security.plainHttpClients }) : t('secure.allHttps');
+  $('#securePlain').classList.toggle('status-error', Boolean(security.plainHttpClients) && security.requireHttps);
+  $('#secureRequire').checked = security.requireHttps;
+}
+async function toggleHttpsReports(event) {
+  const required = event.target.checked;
+  if (required && reportSecurity?.plainHttpClients && !window.confirm(t('secure.requireConfirm', { count: reportSecurity.plainHttpClients }))) { event.target.checked = false; return; }
+  try { await call('set_https_reports', { required }); $('#secureStatus').textContent = required ? t('secure.requiredDone') : t('secure.optionalDone'); await loadReportSecurity(); }
+  catch (error) { event.target.checked = !required; $('#secureStatus').textContent = errorText(error); }
 }
 let mobileAccess = null;
 function renderMobileAccess() {
@@ -527,6 +553,8 @@ document.querySelectorAll('.device-grid').forEach((grid) => grid.addEventListene
 }));
 document.querySelectorAll('.language-select:not(.period-select)').forEach((select) => select.addEventListener('change', () => changeLanguage(select.value)));
 $('#search').addEventListener('input', render);
+$('#secureRequire').addEventListener('change', toggleHttpsReports);
+$('#copyCheckCode').addEventListener('click', () => navigator.clipboard.writeText(reportSecurity?.checkCode || '').catch(() => {}));
 $('#copyToken').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('#token').textContent); $('#copyToken').textContent = t('pairing.copied'); setTimeout(() => ($('#copyToken').textContent = t('pairing.copy')), 1500); }
   catch { $('#copyToken').textContent = t('pairing.selectCode'); }

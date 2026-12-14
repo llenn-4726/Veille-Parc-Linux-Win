@@ -1,3 +1,5 @@
+mod tls;
+
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use serde::Serialize;
 use std::io::{Read, Write};
@@ -29,7 +31,22 @@ struct LocalMetrics {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Report { device_id: String, metrics: LocalMetrics }
-struct Config { server_ip: String, token: String, port: u16 }
+#[derive(Clone)]
+struct Config {
+    server_ip: String, token: String, port: u16,
+    /// HTTPS port of the console.
+    tls_port: u16,
+    /// Check code typed at pairing (16 hex digits), or empty.
+    check_code: String,
+    /// Full fingerprint of the console's certificate, saved after the first HTTPS report.
+    fingerprint: String,
+}
+impl Config {
+    fn new(server_ip:String,token:String,port:u16)->Self{ Config{server_ip,token,port,tls_port:38742,check_code:String::new(),fingerprint:String::new()} }
+    fn to_text(&self)->String{ format!("server_ip={}\ntoken={}\nport={}\ntls_port={}\ncheck_code={}\nfingerprint={}\n",self.server_ip,self.token,self.port,self.tls_port,self.check_code,self.fingerprint) }
+    /// Pin used for HTTPS: the saved fingerprint, else the check code, else none (trust on first use).
+    fn pin(&self)->Option<&str>{ [&self.fingerprint,&self.check_code].into_iter().map(|value|value.as_str()).find(|value|!value.is_empty()) }
+}
 
 /// French when the desktop session is in French (LANGUAGE/LC_ALL/LC_MESSAGES/LANG), English otherwise.
 fn is_french()->bool{
@@ -113,16 +130,27 @@ fn device_id(dir:&std::path::Path)->String{
 }
 fn load_config(path:&PathBuf) -> Result<Config,String> {
     let contents=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
-    let mut ip=String::new(); let mut token=String::new(); let mut port=38741;
+    let mut config=Config::new(String::new(),String::new(),38741);
     for line in contents.lines().map(str::trim).filter(|line|!line.is_empty()&&!line.starts_with('#')) {
-        if let Some((key,value))=line.split_once('=') { match key.trim() { "server_ip"=>ip=value.trim().to_owned(),"token"=>token=value.trim().to_owned(),"port"=>port=value.trim().parse().map_err(|_|"Port invalide".to_owned())?,_=>{} } }
+        if let Some((key,value))=line.split_once('=') {
+            let value=value.trim().to_owned();
+            match key.trim() {
+                "server_ip"=>config.server_ip=value,"token"=>config.token=value,
+                "port"=>config.port=value.parse().map_err(|_|"Port invalide".to_owned())?,
+                "tls_port"=>config.tls_port=value.parse().map_err(|_|"Port HTTPS invalide".to_owned())?,
+                "check_code"=>config.check_code=value,"fingerprint"=>config.fingerprint=value,
+                _=>{}
+            }
+        }
     }
-    validate_config(Config{server_ip:ip,token,port})
+    validate_config(config)
 }
 fn validate_config(config:Config)->Result<Config,String>{
     config.server_ip.parse::<std::net::Ipv4Addr>().map_err(|_|tr("Enter the local IPv4 address of the admin computer.","Entre l’adresse IPv4 locale de l’ordinateur admin."))?;
     if config.token.trim().len()<16{return Err(tr("The pairing code looks incomplete.","Le code d’association semble incomplet."))}
-    if config.port==0{return Err(tr("The port must be between 1 and 65535.","Le port doit être compris entre 1 et 65535."))}
+    if config.port==0||config.tls_port==0{return Err(tr("The port must be between 1 and 65535.","Le port doit être compris entre 1 et 65535."))}
+    if !config.check_code.is_empty()&&!tls::valid_pin(&config.check_code){return Err(tr("The check code has 16 characters (0-9, A-F), as shown under Pair a client.","Le code de vérification compte 16 caractères (0-9, A-F), comme affiché sous Associer un client."))}
+    if !config.fingerprint.is_empty()&&!tls::valid_pin(&config.fingerprint){return Err(tr("The saved certificate fingerprint is damaged: run the configuration again.","L’empreinte de certificat enregistrée est abîmée : relance la configuration."))}
     Ok(config)
 }
 fn configure_gui(path:&PathBuf)->Result<Config,String>{
@@ -131,21 +159,28 @@ fn configure_gui(path:&PathBuf)->Result<Config,String>{
     let previous=load_config(path).ok();
     let port=previous.as_ref().map(|config|config.port).unwrap_or(38741);
     let window=gtk::Window::new(gtk::WindowType::Toplevel);
-    window.set_title(&tr("Configure Veille-Parc Client","Configurer Veille-Parc Client")); window.set_default_size(480,300); window.set_position(gtk::WindowPosition::Center);
+    window.set_title(&tr("Configure Veille-Parc Client","Configurer Veille-Parc Client")); window.set_default_size(520,340); window.set_position(gtk::WindowPosition::Center);
     let outer=gtk::Box::new(gtk::Orientation::Vertical,12); outer.set_margin_top(24); outer.set_margin_bottom(24); outer.set_margin_start(26); outer.set_margin_end(26);
     let title=gtk::Label::new(None); title.set_markup(&format!("<span size='large' weight='bold'>{}</span>",tr("Pair this computer with Veille-Parc","Associer cet ordinateur à Veille-Parc"))); title.set_xalign(0.0); outer.pack_start(&title,false,false,0);
     let help=gtk::Label::new(Some(&tr("Enter the IPv4 address of the admin PC and the code shown in its Veille-Parc window.","Saisis l’adresse IPv4 du PC admin et le code affiché dans sa fenêtre Veille-Parc."))); help.set_line_wrap(true); help.set_xalign(0.0); outer.pack_start(&help,false,false,0);
     let grid=gtk::Grid::new(); grid.set_row_spacing(10); grid.set_column_spacing(12);
     let ip_label=gtk::Label::new(Some(&tr("Admin IP address","Adresse IP admin"))); ip_label.set_xalign(0.0); let ip_entry=gtk::Entry::new(); ip_entry.set_placeholder_text(Some(&tr("e.g. 192.168.10.91","ex. 192.168.10.91")));
     let token_label=gtk::Label::new(Some(&tr("Pairing code","Code d’association"))); token_label.set_xalign(0.0); let token_entry=gtk::Entry::new(); token_entry.set_visibility(false); token_entry.set_placeholder_text(Some(&tr("Code shown on the admin PC","Code affiché sur le PC admin")));
-    if let Some(config)=previous { ip_entry.set_text(&config.server_ip); token_entry.set_text(&config.token); }
-    grid.attach(&ip_label,0,0,1,1); grid.attach(&ip_entry,1,0,1,1); grid.attach(&token_label,0,1,1,1); grid.attach(&token_entry,1,1,1,1); outer.pack_start(&grid,false,false,0);
-    let status=gtk::Label::new(Some(&tr(&format!("TCP port {port} must be allowed between the two PCs."),&format!("Le port TCP {port} doit être autorisé entre les deux PC.")))); status.set_xalign(0.0); status.set_line_wrap(true); outer.pack_start(&status,false,false,0);
+    let check_label=gtk::Label::new(Some(&tr("Check code (HTTPS)","Code de vérification (HTTPS)"))); check_label.set_xalign(0.0); let check_entry=gtk::Entry::new(); check_entry.set_placeholder_text(Some(&tr("Optional, e.g. 3A9F C271 0B5E D418","Facultatif, ex. 3A9F C271 0B5E D418")));
+    let previous_fingerprint=previous.as_ref().map(|config|(config.server_ip.clone(),config.fingerprint.clone(),config.check_code.clone()));
+    if let Some(config)=&previous { ip_entry.set_text(&config.server_ip); token_entry.set_text(&config.token); check_entry.set_text(&config.check_code); }
+    grid.attach(&ip_label,0,0,1,1); grid.attach(&ip_entry,1,0,1,1); grid.attach(&token_label,0,1,1,1); grid.attach(&token_entry,1,1,1,1); grid.attach(&check_label,0,2,1,1); grid.attach(&check_entry,1,2,1,1); outer.pack_start(&grid,false,false,0);
+    let status=gtk::Label::new(Some(&tr(&format!("TCP ports {port} and 38742 (HTTPS) must be allowed between the two PCs. With the check code, reports go only to this console."),&format!("Les ports TCP {port} et 38742 (HTTPS) doivent être autorisés entre les deux PC. Avec le code de vérification, les rapports ne vont qu’à cette console.")))); status.set_xalign(0.0); status.set_line_wrap(true); outer.pack_start(&status,false,false,0);
     let buttons=gtk::Box::new(gtk::Orientation::Horizontal,8); buttons.set_halign(gtk::Align::End);
     let cancel=gtk::Button::with_label(&tr("Cancel","Annuler")); let save=gtk::Button::with_label(&tr("Save and start","Enregistrer et démarrer")); buttons.pack_start(&cancel,false,false,0); buttons.pack_start(&save,false,false,0); outer.pack_start(&buttons,false,false,0);
     window.add(&outer); let result:Rc<RefCell<Option<Config>>>=Rc::new(RefCell::new(None));
-    {let result=result.clone();let ip=ip_entry.clone();let token=token_entry.clone();let status=status.clone();save.connect_clicked(move |_|{
-      match validate_config(Config{server_ip:ip.text().trim().to_string(),token:token.text().trim().to_string(),port}){
+    {let result=result.clone();let ip=ip_entry.clone();let token=token_entry.clone();let check=check_entry.clone();let status=status.clone();save.connect_clicked(move |_|{
+      let mut config=Config::new(ip.text().trim().to_string(),token.text().trim().to_string(),port);
+      config.check_code=check.text().trim().to_string();
+      // The saved certificate stays pinned while the console and the check code are the same;
+      // changing either starts over (new console, or certificate replaced on purpose).
+      if let Some((old_ip,old_fingerprint,old_check))=&previous_fingerprint { if *old_ip==config.server_ip&&*old_check==config.check_code { config.fingerprint=old_fingerprint.clone(); } }
+      match validate_config(config){
         Ok(config)=>{*result.borrow_mut()=Some(config);status.set_text(&tr("Configuration saved. Starting the client…","Configuration enregistrée. Démarrage du client…"));gtk::main_quit();},
         Err(error)=>status.set_text(&error),
       }
@@ -154,13 +189,26 @@ fn configure_gui(path:&PathBuf)->Result<Config,String>{
     let saved=result.borrow_mut().take();
     saved.ok_or_else(||tr("Configuration cancelled.","Configuration annulée."))
 }
-fn send_report(ip:&str,port:u16,token:&str,report:&Report)->Result<(),String>{
+/// Sends a report over HTTPS, or over plain HTTP only while this client has never seen the
+/// console's certificate and has no check code (a console older than 0.4 has no HTTPS reports).
+/// Returns the fingerprint to save after a first HTTPS report.
+fn deliver(config:&Config,report:&Report)->Result<(&'static str,Option<String>),String>{
+    let body=serde_json::to_vec(report).map_err(|e|e.to_string())?;
+    let address=format!("{}:{}",config.server_ip,config.tls_port).to_socket_addrs().map_err(|e|e.to_string())?.next().ok_or("Adresse serveur invalide")?;
+    match tls::post_report(address,config.pin(),&config.token,&body){
+        Ok(fingerprint)=>Ok(("HTTPS",(config.fingerprint.is_empty()).then_some(fingerprint))),
+        Err(tls::Failure::CertificateChanged(found))=>Err(format!("{} ({found})",tr("the console's certificate is not the expected one: reports stopped. If the console was reinstalled, run the configuration again","le certificat de la console n’est pas celui attendu : envoi arrêté. Si la console a été réinstallée, relance la configuration"))),
+        Err(tls::Failure::Refused(status))=>Err(status),
+        Err(tls::Failure::Unreachable(error)) if config.pin().is_none()=>send_report(&config.server_ip,config.port,&config.token,&body).map(|_|("HTTP",None)).map_err(|http|format!("HTTPS: {error}; HTTP: {http}")),
+        Err(tls::Failure::Unreachable(error))=>Err(format!("HTTPS: {error}")),
+    }
+}
+fn send_report(ip:&str,port:u16,token:&str,body:&[u8])->Result<(),String>{
     let address=format!("{ip}:{port}").to_socket_addrs().map_err(|e|e.to_string())?.next().ok_or("Adresse serveur invalide")?;
     let mut stream=TcpStream::connect_timeout(&address,Duration::from_secs(3)).map_err(|e|e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok(); stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    let body=serde_json::to_vec(report).map_err(|e|e.to_string())?;
     write!(stream,"POST /api/report HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).map_err(|e|e.to_string())?;
-    stream.write_all(&body).map_err(|e|e.to_string())?;
+    stream.write_all(body).map_err(|e|e.to_string())?;
     let mut response=String::new(); stream.read_to_string(&mut response).map_err(|e|e.to_string())?;
     if response.starts_with("HTTP/1.1 200")||response.starts_with("HTTP/1.0 200"){Ok(())}else{Err(response.lines().next().unwrap_or("Erreur serveur").into())}
 }
@@ -200,7 +248,16 @@ fn run_agent(config_path:PathBuf,config:Config){
             match load_config(&config_path){Ok(updated)=>{println!("Configuration rechargée → {}:{}",updated.server_ip,updated.port);config=updated;},Err(error)=>eprintln!("Nouvelle configuration ignorée : {error}")}
         }
         let report=Report{device_id:device_id.clone(),metrics:collect(&mut system)};
-        match send_report(&config.server_ip,config.port,&config.token,&report){Ok(())=>println!("Mesures envoyées · CPU {}% · RAM {}%",report.metrics.cpu_percent,report.metrics.ram_percent),Err(error)=>eprintln!("Admin injoignable ({error}); nouvel essai dans 5 s")}
+        match deliver(&config,&report){
+            Ok((transport,new_fingerprint))=>{
+                println!("Mesures envoyées ({transport}) · CPU {}% · RAM {}%",report.metrics.cpu_percent,report.metrics.ram_percent);
+                if let Some(fingerprint)=new_fingerprint {
+                    config.fingerprint=fingerprint;
+                    match write_private(&config_path,&config.to_text()){Ok(())=>{config_time=modified(&config_path);println!("Certificat de la console enregistré : {}",config.fingerprint);},Err(error)=>eprintln!("Certificat de la console non enregistré : {error}")}
+                }
+            }
+            Err(error)=>eprintln!("Admin injoignable ({error}); nouvel essai dans 5 s"),
+        }
         std::thread::sleep(Duration::from_secs(5));
     }
 }
@@ -217,7 +274,7 @@ fn main(){
     }
     if args.iter().any(|arg|arg=="--configure")||!ready_marker.exists(){
         let config=configure_gui(&config_path).unwrap_or_else(|error|{eprintln!("Configuration annulée : {error}");std::process::exit(2)});
-        let contents=format!("server_ip={}\ntoken={}\nport={}\n",config.server_ip,config.token,config.port);
+        let contents=config.to_text();
         if let Err(error)=write_private(&config_path,&contents).and_then(|_|std::fs::write(&ready_marker,"ok")){eprintln!("Impossible d’enregistrer la configuration : {error}");std::process::exit(2)}
         if let Err(error)=install_autostart(&executable){eprintln!("Configuration enregistrée, mais démarrage automatique indisponible : {error}");}
         if let Err(error)=start_background(&executable){eprintln!("Configuration enregistrée, mais démarrage du client impossible : {error}");std::process::exit(2)}
