@@ -38,16 +38,28 @@ npm run tauri build
 
 Les artefacts sont créés dans `src-tauri/target/release/bundle`. Il faut construire séparément sur Windows et Linux pour obtenir un paquet natif adapté à chaque système.
 
-## Compte administrateur
+## Comptes et rôles
 
-Au premier lancement, Veille-Parc demande de créer le compte administrateur (nom d'utilisateur et mot de passe d'au moins 8 caractères). La console, le code d'association et les réglages de notification restent verrouillés tant que tu n'es pas connecté.
+Au premier lancement, Veille-Parc demande de créer le premier compte administrateur. La console, le code d'association et les réglages de notification restent verrouillés tant que tu n'es pas connecté. Les administrateurs ajoutent ensuite un compte par personne dans **Paramètres → Utilisateurs** : le journal indique alors qui a fait quoi.
 
-- Le mot de passe est enregistré sous forme d'empreinte Argon2id dans `admin-account.json`, lisible uniquement par ton utilisateur sous Linux.
-- Après 5 connexions ratées, les essais sont bloqués 30 secondes, puis deux fois plus longtemps à chaque nouvel échec (jusqu'à 15 minutes).
+| Rôle | Peut |
+| --- | --- |
+| Lecture seule | Voir le parc, les indicateurs, les alertes, les tickets et les performances ; exporter en CSV |
+| Technicien | Aussi modifier les fiches d'inventaire, lancer ou terminer une maintenance, ouvrir et clore des tickets, voir le code d'association |
+| Administrateur | Tout, dont les utilisateurs, la politique de sécurité, les notifications, l'accès téléphone, les objectifs de service, le verrouillage automatique et le journal |
+
+L'interface masque ce qu'un rôle ne peut pas utiliser, et la console refuse la commande de toute façon. Un changement de rôle, un compte désactivé ou supprimé s'applique dès l'action suivante, sans déconnexion.
+
+- **Nouveaux comptes :** l'administrateur choisit le rôle et un mot de passe provisoire (**Générer** en tire un au hasard). La personne doit le remplacer à sa première connexion avant d'utiliser la console. **Mot de passe** définit un nouveau mot de passe provisoire pour quelqu'un qui a oublié le sien, et **Réinit. 2FA** retire l'application d'authentification de quelqu'un qui a perdu son téléphone.
+- **Politique de mot de passe :** au moins 12 caractères par défaut (de 10 à 64 dans **Paramètres → Politique de sécurité**). Sont refusés les mots de passe courants (« Password2024! », « azertyuiop… »), ceux qui contiennent le nom d'utilisateur, les chiffres seuls, les suites comme « abcdef » ou « 123456 » et ceux qui ont trop peu de caractères différents. Le nouveau mot de passe doit être différent de l'actuel.
+- **Double authentification obligatoire (politique facultative) :** les comptes sans application d'authentification doivent en lier une à leur prochaine connexion. Un administrateur ne peut l'imposer qu'après l'avoir activée sur son propre compte, et personne ne peut alors désactiver la sienne.
+- **Blocages :** après 5 connexions ratées sur la console, les essais sont bloqués 30 secondes, puis deux fois plus longtemps à chaque nouvel échec (jusqu'à 15 minutes). Après 10 échecs de suite, le compte lui-même est bloqué 30 minutes, même après un redémarrage ; **Débloquer** lève le blocage.
+- **Toujours un administrateur :** le dernier administrateur actif ne peut être ni rétrogradé, ni désactivé, ni supprimé, et personne ne peut désactiver ou supprimer son propre compte.
+- Les mots de passe sont enregistrés sous forme d'empreinte Argon2id dans `accounts.json`, lisible uniquement par ton utilisateur sous Linux. Une console antérieure à la version 0.4 transforme son `admin-account.json` en premier compte administrateur au premier démarrage.
 - La console se verrouille seule après 15 minutes sans activité clavier ou souris. Le délai se change, ou se désactive avec 0, dans **Paramètres**. Le bouton **Verrouiller** de la barre latérale la verrouille tout de suite.
-- **Double authentification (facultative) :** dans **Paramètres**, **Activer la double authentification** affiche un QR code à scanner avec une application d'authentification (Google Authenticator, Microsoft Authenticator, Authy, FreeOTP…), puis demande un premier code. La connexion demande ensuite le mot de passe et le code à 6 chiffres de l'application. Dix codes de secours à usage unique sont affichés une seule fois, pour se connecter sans le téléphone ; **Nouveaux codes de secours** les remplace. La désactivation demande le mot de passe et un code. Les codes suivent la RFC 6238 (30 secondes, un pas de décalage d'horloge toléré) ; un code ne peut pas servir deux fois et un code faux compte comme un échec de connexion. Le secret est conservé dans `admin-account.json` ; seule une empreinte de chaque code de secours est conservée.
-- Les connexions, échecs, déconnexions, verrouillages automatiques, changements de mot de passe et de double authentification apparaissent dans le journal.
-- **Mot de passe oublié :** ferme Veille-Parc, supprime `admin-account.json` du dossier de configuration, puis crée un nouveau compte. Les données de supervision sont conservées.
+- **Double authentification :** dans **Paramètres**, **Activer la double authentification** affiche un QR code à scanner avec une application d'authentification (Google Authenticator, Microsoft Authenticator, Authy, FreeOTP…), puis demande un premier code. La connexion demande ensuite le mot de passe et le code à 6 chiffres de l'application. Dix codes de secours à usage unique sont affichés une seule fois, pour se connecter sans le téléphone ; **Nouveaux codes de secours** les remplace. La désactivation demande le mot de passe et un code. Les codes suivent la RFC 6238 (30 secondes, un pas de décalage d'horloge toléré) ; un code ne peut pas servir deux fois et un code faux compte comme un échec de connexion. Le secret est conservé dans `accounts.json` ; seule une empreinte de chaque code de secours est conservée.
+- Les connexions, échecs, déconnexions, verrouillages automatiques, blocages de compte, changements de mot de passe et de double authentification, et chaque modification des utilisateurs ou de la politique de sécurité apparaissent dans le journal.
+- **Mot de passe oublié :** demande un mot de passe provisoire à un administrateur. Si aucun administrateur ne peut se connecter, ferme Veille-Parc, supprime `accounts.json` du dossier de configuration, puis crée un nouveau compte. Les données de supervision sont conservées.
 
 **Apparence :** **Paramètres → Apparence** choisit le thème (Système, qui suit le mode clair ou sombre de l'ordinateur, Clair ou Sombre) et la couleur d'accent (vert, bleu, violet, orange, rose, bleu canard). Le choix est enregistré avec les préférences de la console et s'applique aussi à l'écran de connexion.
 

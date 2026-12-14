@@ -38,16 +38,28 @@ npm run tauri build
 
 Artifacts are created in `src-tauri/target/release/bundle`. Build separately on Windows and on Linux to get a native package for each system.
 
-## Administrator account
+## Accounts and roles
 
-On first launch, Veille-Parc asks you to create the administrator account (username and password of at least 8 characters). The console, the pairing code and the notification settings stay locked until you sign in.
+On first launch, Veille-Parc asks you to create the first administrator account. The console, the pairing code and the notification settings stay locked until you sign in. Administrators then add one account per person in **Settings → Users**, so the activity log shows who did what.
 
-- The password is stored as an Argon2id hash in `admin-account.json`, readable only by your user on Linux.
-- After 5 failed sign-ins, attempts are blocked for 30 seconds, then for twice as long after each new failure (up to 15 minutes).
+| Role | Can |
+| --- | --- |
+| Viewer | See the fleet, indicators, alerts, tickets and performance; export CSV files |
+| Technician | Also edit inventory sheets, start or end maintenance, open and close tickets, see the pairing code |
+| Administrator | Everything, including users, security policy, notifications, phone access, service level targets, auto-lock and the activity log |
+
+The interface hides what a role cannot use, and the console refuses the command anyway. A role change, a disabled or a deleted account applies at the next action, without signing out.
+
+- **New accounts:** the administrator chooses the role and a temporary password (**Generate** draws a random one). The user must replace it at the first sign-in before using the console. **Password** sets a new temporary password for a user who forgot theirs, and **Reset 2FA** removes the authenticator app of a user who lost their phone.
+- **Password policy:** at least 12 characters by default (10 to 64 in **Settings → Security policy**). Common passwords ("Password2024!", "azertyuiop…"), passwords that contain the username, digits only, runs such as "abcdef" or "123456" and too few different characters are refused. A new password must differ from the current one.
+- **Two-factor authentication mandatory (optional policy):** accounts without an authenticator app must link one at their next sign-in. An administrator can turn it on only after turning it on for their own account, and nobody can then turn theirs off.
+- **Lockouts:** after 5 failed sign-ins on the console, attempts are blocked for 30 seconds, then twice as long after each new failure (up to 15 minutes). After 10 failures in a row, the account itself is locked for 30 minutes, even after a restart; **Unlock** lifts it.
+- **Always one administrator:** the last active administrator cannot be demoted, disabled or deleted, and nobody can disable or delete their own account.
+- Passwords are stored as Argon2id hashes in `accounts.json`, readable only by your user on Linux. A console from before version 0.4 turns its `admin-account.json` into the first administrator account at the first start.
 - The console locks itself after 15 minutes without keyboard or mouse activity. Change the delay, or disable it with 0, in **Settings**. The **Lock** button in the sidebar locks it immediately.
-- **Two-factor authentication (optional):** in **Settings**, **Turn on two-factor authentication** shows a QR code to scan with an authenticator app (Google Authenticator, Microsoft Authenticator, Authy, FreeOTP…), then asks for a first code. Signing in then needs the password and the 6-digit code of the app. Ten single-use recovery codes are shown once, to sign in without the phone; **New recovery codes** replaces them. Turning 2FA off needs the password and a code. Codes follow RFC 6238 (30 seconds, one step of clock drift allowed); a code cannot be used twice, and a wrong code counts as a failed sign-in. The secret is kept in `admin-account.json`; only a hash of each recovery code is kept.
-- Sign-ins, failures, sign-outs, automatic locks password changes and two-factor changes appear in the activity log.
-- **Forgotten password:** close Veille-Parc, delete `admin-account.json` from the configuration folder, then create a new account. Monitoring data is kept.
+- **Two-factor authentication:** in **Settings**, **Turn on two-factor authentication** shows a QR code to scan with an authenticator app (Google Authenticator, Microsoft Authenticator, Authy, FreeOTP…), then asks for a first code. Signing in then needs the password and the 6-digit code of the app. Ten single-use recovery codes are shown once, to sign in without the phone; **New recovery codes** replaces them. Turning 2FA off needs the password and a code. Codes follow RFC 6238 (30 seconds, one step of clock drift allowed); a code cannot be used twice, and a wrong code counts as a failed sign-in. The secret is kept in `accounts.json`; only a hash of each recovery code is kept.
+- Sign-ins, failures, sign-outs, automatic locks, account locks, password and two-factor changes, and every change to users or to the security policy appear in the activity log.
+- **Forgotten password:** ask an administrator for a temporary one. If no administrator can sign in, close Veille-Parc, delete `accounts.json` from the configuration folder, then create a new account. Monitoring data is kept.
 
 **Appearance:** **Settings → Appearance** chooses the theme (System, which follows the light or dark mode of the computer, Light or Dark) and the accent colour (green, blue, violet, orange, pink, teal). The choice is saved with the console preferences and also applies to the sign-in screen.
 

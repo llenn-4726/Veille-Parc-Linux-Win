@@ -41,10 +41,10 @@
           <button class="nav-item" data-view="devices"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/></svg><i data-i18n="nav.devices">Computers</i> <b id="menuDeviceCount">1</b></button>
           <button class="nav-item" data-view="alerts"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2H4.5z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg><i data-i18n="nav.alerts">Alerts</i> <b id="menuAlertCount" class="alert-count">0</b></button>
           <button class="nav-item" data-view="tickets"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.2 5.2l-6 6a1.4 1.4 0 0 0 2 2l6-6a4 4 0 0 0 5.2-5.2l-2.4 2.4-2.1-.5-.5-2.1z"/></svg><i data-i18n="nav.tickets">Interventions</i> <b id="menuTicketCount" class="ticket-count" hidden>0</b></button>
-          <button class="nav-item" data-view="pairing"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg><i data-i18n="nav.pairing">Pair a client</i></button>
-          <button class="nav-item" data-view="audit"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r=".8"/><circle cx="4" cy="12" r=".8"/><circle cx="4" cy="18" r=".8"/></svg><i data-i18n="nav.audit">Activity log</i></button>
+          <button class="nav-item needs-tech" data-view="pairing"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg><i data-i18n="nav.pairing">Pair a client</i></button>
+          <button class="nav-item needs-admin" data-view="audit"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r=".8"/><circle cx="4" cy="12" r=".8"/><circle cx="4" cy="18" r=".8"/></svg><i data-i18n="nav.audit">Activity log</i></button>
           <button class="nav-item" data-view="performance"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><i data-i18n="nav.performance">Performance</i></button>
-          <button class="nav-item" data-view="notifications"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4 10.5 14.5"/><path d="M21 4 14.5 21l-4-6.5L4 10.5z"/></svg><i data-i18n="nav.notifications">Notifications</i></button>
+          <button class="nav-item needs-admin" data-view="notifications"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4 10.5 14.5"/><path d="M21 4 14.5 21l-4-6.5L4 10.5z"/></svg><i data-i18n="nav.notifications">Notifications</i></button>
           <button class="nav-item" data-view="settings"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg><i data-i18n="nav.settings">Settings</i></button>
         </nav>
         <div class="sidebar-account">
@@ -135,7 +135,7 @@
             <div class="pairing-step"><span>3</span><div><h3 data-i18n="pairing.step3"></h3><p data-i18n="pairing.step3Hint"></p></div></div>
           </div>
           <div class="security-note"><strong data-i18n="pairing.lanOnly"></strong><p data-i18n="pairing.lanOnlyHint"></p></div>
-          <div class="settings-card mobile-card">
+          <div class="settings-card mobile-card needs-admin">
             <div class="mobile-head">
               <span class="stat-icon ok"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg></span>
               <div><h3 data-i18n="mobile.title"></h3><p class="settings-help" data-i18n="mobile.subtitle"></p></div>
@@ -213,17 +213,21 @@
 
         <section class="view" id="view-settings">
           <div class="view-intro"><div><h2 data-i18n="settings.title"></h2><p data-i18n="settings.subtitle"></p></div></div>
+          <div id="gateNotice" class="security-note gate-notice" role="alert" hidden><strong id="gateTitle"></strong><p id="gateText"></p></div>
           <div class="settings-card">
             <h3 data-i18n="settings.languageTitle"></h3>
             <p class="settings-help" data-i18n="settings.languageHelp"></p>
             <select class="language-select settings-select" data-i18n-aria="language.label"></select>
 
+            <div class="gate-hide">
             <h3 data-i18n="appearance.title"></h3>
             <p class="settings-help" data-i18n="appearance.help"></p>
             <div class="appearance-row" id="themeChoices" role="radiogroup" data-i18n-aria="appearance.themeLabel"></div>
             <div class="appearance-row" id="accentChoices" role="radiogroup" data-i18n-aria="appearance.accentLabel"></div>
             <p id="appearanceStatus" class="channel-status status-error" role="status"></p>
+            </div>
 
+            <div class="needs-admin gate-hide">
             <h3 data-i18n="settings.lockTitle"></h3>
             <p class="settings-help" data-i18n="settings.lockHelp"></p>
             <form id="lockForm" class="inline-form">
@@ -231,6 +235,7 @@
               <button class="secondary-button" type="submit" data-i18n="settings.lockSave"></button>
               <span id="lockStatus" role="status"></span>
             </form>
+            </div>
 
             <h3 data-i18n="settings.accountTitle"></h3>
             <p class="settings-help" id="accountHelp"></p>
@@ -243,6 +248,7 @@
               <div class="settings-actions"><button class="primary-button" type="submit" data-i18n="settings.changePassword"></button><button class="secondary-button" id="signOutButton" type="button" data-i18n="settings.signOut"></button><span id="passwordStatus" role="status"></span></div>
             </form>
 
+            <div id="tfaSection">
             <h3 data-i18n="tfa.title"></h3>
             <p class="settings-help" data-i18n="tfa.help"></p>
             <p id="tfaState" class="tfa-state"></p>
@@ -280,6 +286,23 @@
               </form>
             </div>
             <p id="tfaStatus" class="channel-status" role="status"></p>
+            </div>
+          </div>
+          <div class="settings-card users-card needs-admin gate-hide">
+            <div class="users-head">
+              <div><h3 data-i18n="users.title"></h3><p class="settings-help" data-i18n="users.help"></p></div>
+              <button class="primary-button" id="addUser" type="button" data-i18n="users.add"></button>
+            </div>
+            <div class="table-wrap"><table class="data-table users-table"><thead><tr><th data-i18n="users.name"></th><th data-i18n="users.role"></th><th data-i18n="users.lastLogin"></th><th data-i18n="users.state"></th><th></th></tr></thead><tbody id="usersRows"></tbody></table></div>
+            <p class="settings-help roles-help" data-i18n="users.rolesHelp"></p>
+            <h3 data-i18n="policy.title"></h3>
+            <p class="settings-help" data-i18n="policy.help"></p>
+            <form id="policyForm" autocomplete="off">
+              <label class="setting-field policy-length"><span data-i18n="policy.minLength"></span><input id="policyMinLength" type="number" min="10" max="64" required /></label>
+              <label class="remote-toggle"><input type="checkbox" id="policyTwoFactor" /><span><strong data-i18n="policy.requireTwoFactor"></strong><small data-i18n="policy.requireTwoFactorHint"></small></span></label>
+              <div class="settings-actions"><button class="secondary-button" type="submit" data-i18n="policy.save"></button></div>
+            </form>
+            <p id="usersStatus" class="channel-status" role="status"></p>
           </div>
         </section>
         <footer data-i18n="footer"></footer>
@@ -323,6 +346,24 @@
         <div class="settings-actions">
           <button class="primary-button" type="submit" data-i18n="maintenance.start"></button>
           <button class="secondary-button" type="button" id="maintenanceCancel" data-i18n="channel.cancel"></button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- New account, or temporary password of an existing one. -->
+    <dialog id="userDialog" class="channel-dialog small-dialog">
+      <form id="userForm" autocomplete="off">
+        <div class="channel-dialog-head"><h3 id="userDialogTitle"></h3></div>
+        <label class="setting-field"><span data-i18n="auth.username"></span><input id="userName" maxlength="32" required /></label>
+        <label class="setting-field" id="userRoleField"><span data-i18n="users.role"></span>
+          <select id="userRole"><option value="viewer" data-i18n="role.viewer"></option><option value="technician" data-i18n="role.technician"></option><option value="admin" data-i18n="role.admin"></option></select></label>
+        <label class="setting-field"><span data-i18n="users.temporaryPassword"></span><input id="userPassword" class="mono-input" maxlength="128" required /></label>
+        <div class="password-tools"><button class="secondary-button compact-button" type="button" id="userGenerate" data-i18n="users.generate"></button><button class="secondary-button compact-button" type="button" id="userCopy" data-i18n="users.copy"></button></div>
+        <p class="settings-help" data-i18n="users.temporaryHelp"></p>
+        <p id="userDialogStatus" class="channel-status status-error" role="status"></p>
+        <div class="settings-actions">
+          <button class="primary-button" type="submit" data-i18n="users.save"></button>
+          <button class="secondary-button" type="button" id="userCancel" data-i18n="channel.cancel"></button>
         </div>
       </form>
     </dialog>
