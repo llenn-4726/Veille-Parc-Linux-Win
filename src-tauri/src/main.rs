@@ -45,7 +45,7 @@ const RECEIVER_PORT: u16 = 38741;
 const MOBILE_TLS_PORT: u16 = 38742;
 /// Newest client version known to this console, by kind. A device that reports an older
 /// version, or none, is flagged as running an outdated agent.
-const AGENT_BASELINE: [(&str, &str); 3] = [("linux", "0.3.0"), ("windows", "0.4.0"), ("android", "1.1.0")];
+const AGENT_BASELINE: [(&str, &str); 3] = [("linux", "0.4.0"), ("windows", "0.5.0"), ("android", "1.2.0")];
 // Tolérance sur la durée couverte par la fenêtre d'alerte : les rapports arrivent toutes les ~5 s,
 // donc le premier échantillon tombe rarement pile au début de la fenêtre.
 const SUSTAIN_TOLERANCE_SECS: u64 = 2 * REPORT_INTERVAL_SECS;
@@ -91,11 +91,16 @@ struct ClientReport { device_id: String, metrics: LocalMetrics }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ClientSnapshot { device_id: String, metrics: LocalMetrics, last_seen: u64, online: bool, source_ip: String }
+struct ClientSnapshot { device_id: String, metrics: LocalMetrics, last_seen: u64, online: bool, source_ip: String, secure: bool }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ClientRecord { metrics: LocalMetrics, last_seen: u64, online: bool, source_ip: String }
+struct ClientRecord {
+    metrics: LocalMetrics, last_seen: u64, online: bool, source_ip: String,
+    /// The last report came through the HTTPS endpoint.
+    #[serde(default)]
+    secure: bool,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,10 +276,12 @@ struct Preferences {
     accent: String,
     /// Days the activity log is kept (30 to 730).
     audit_retention_days: u64,
+    /// Reports over plain HTTP are refused: computers must use the HTTPS endpoint.
+    require_https_reports: bool,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Self { language: "en".into(), auto_lock_minutes: 15, theme: "system".into(), accent: "green".into(), audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS } }
+    fn default() -> Self { Self { language: "en".into(), auto_lock_minutes: 15, theme: "system".into(), accent: "green".into(), audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS, require_https_reports: false } }
 }
 
 const THEMES: [&str; 3] = ["system", "light", "dark"];
@@ -922,7 +929,7 @@ fn get_clients(state: tauri::State<'_, AdminState>) -> Result<Vec<ClientSnapshot
 
 fn client_snapshots(state: &AdminState) -> Vec<ClientSnapshot> {
     let mut list: Vec<ClientSnapshot> = state.clients.lock().map(|clients| clients.iter().map(|(id, client)| ClientSnapshot {
-        device_id: id.clone(), metrics: client.metrics.clone(), last_seen: client.last_seen, online: client.online, source_ip: client.source_ip.clone(),
+        device_id: id.clone(), metrics: client.metrics.clone(), last_seen: client.last_seen, online: client.online, source_ip: client.source_ip.clone(), secure: client.secure,
     }).collect()).unwrap_or_default();
     // Ordre stable (l'ordre d'un HashMap change au gré des insertions et faisait sauter les cartes).
     list.sort_by(|a, b| a.metrics.host_name.to_lowercase().cmp(&b.metrics.host_name.to_lowercase()).then_with(|| a.device_id.cmp(&b.device_id)));
@@ -1319,6 +1326,37 @@ fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Resu
 fn get_pairing_token(state: tauri::State<'_, AdminState>) -> Result<String, String> {
     require_role(&state, Role::Technician)?;
     Ok(state.token.clone())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportSecurity {
+    /// HTTPS port, once the endpoint is listening.
+    tls_port: Option<u16>,
+    fingerprint: Option<String>,
+    /// First 8 bytes of the fingerprint, typed into a client to pin the certificate.
+    check_code: Option<String>,
+    require_https: bool,
+    /// Paired computers whose last report came over plain HTTP.
+    plain_http_clients: usize,
+}
+
+/// First 16 hex digits of a certificate fingerprint, in groups of four: "3A9F C271 0B5E D418".
+fn check_code(fingerprint: &str) -> String {
+    let hex: String = fingerprint.chars().filter(char::is_ascii_hexdigit).take(16).collect();
+    hex.as_bytes().chunks(4).map(|chunk| String::from_utf8_lossy(chunk).into_owned()).collect::<Vec<_>>().join(" ")
+}
+
+/// What a computer needs to send its reports over HTTPS.
+#[tauri::command]
+fn get_report_security(state: tauri::State<'_, AdminState>) -> Result<ReportSecurity, String> {
+    require_role(&state, Role::Technician)?;
+    let fingerprint = state.mobile_tls.lock().ok().and_then(|tls| tls.clone());
+    let plain_http_clients = state.clients.lock().map(|clients| clients.values().filter(|client| !client.secure).count()).unwrap_or(0);
+    Ok(ReportSecurity {
+        tls_port: fingerprint.as_ref().map(|_| MOBILE_TLS_PORT), check_code: fingerprint.as_deref().map(check_code), fingerprint,
+        require_https: https_reports_required(&state), plain_http_clients,
+    })
 }
 
 // ---------- Admin account and preferences ----------
@@ -2075,6 +2113,85 @@ fn mobile_overview(state: &AdminState, presented: &str, source_ip: &str, now: u6
     match serde_json::to_string(&overview) { Ok(body) => (200, body), Err(_) => (500, r#"{"error":"unavailable"}"#.into()) }
 }
 
+/// Refuses (or allows again) reports over plain HTTP. Computers that still use it stop
+/// reporting until they are set up for HTTPS.
+#[tauri::command]
+fn set_https_reports(state: tauri::State<'_, AdminState>, required: bool) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    save_preferences(&state, |prefs| prefs.require_https_reports = required)?;
+    audit(&state, if required { "https_reports_required" } else { "https_reports_optional" }, &admin, if required { "detail.httpsReportsRequired" } else { "detail.httpsReportsOptional" });
+    Ok(())
+}
+
+/// Checks the pairing code of a report. A wrong code is counted for the security alert.
+fn report_authorized(state: &AdminState, authorization: &str, source_ip: &str, now: u64) -> bool {
+    let expected = format!("Bearer {}", state.token);
+    let authorized = constant_time_eq(authorization.as_bytes(), expected.as_bytes());
+    if !authorized { record_auth_failure(state, source_ip, now, false); }
+    authorized
+}
+
+/// Records a report from a computer, received over HTTP or HTTPS. Returns the HTTP status.
+fn accept_report(state: &AdminState, body: &[u8], source_ip: &str, route: &str, trace_id: &str, started: Instant, now: u64) -> u16 {
+    let parsed = serde_json::from_slice::<ClientReport>(body).ok();
+    let Some(mut report) = parsed.filter(|report| !report.device_id.trim().is_empty() && report.device_id.len() <= 128) else { return 400; };
+    let source_ip = source_ip.to_owned();
+    let trace_id = trace_id.to_owned();
+    let route = route.to_owned();
+    let secure = route.starts_with("HTTPS ");
+    clean_agent_fields(&mut report.metrics);
+    let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let report_device_id = report.device_id.clone();
+    let host_name = report.metrics.host_name.clone();
+    let mut should_log_connection = true;
+    let mut was_reconnected = false;
+    let mut missed_disconnect = None;
+    if let Ok(mut clients) = state.clients.lock() {
+        if let Some(previous) = clients.get(&report_device_id) {
+            was_reconnected = !previous.online || now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS;
+            should_log_connection = was_reconnected;
+            if previous.online && now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS {
+                missed_disconnect = Some((previous.source_ip.clone(), previous.last_seen));
+            }
+        }
+        clients.insert(report_device_id.clone(), ClientRecord { metrics: report.metrics.clone(), last_seen: now, online: true, source_ip: source_ip.clone(), secure });
+        if should_log_connection { state.clients_dirty.store(true, Ordering::SeqCst); }
+    }
+    // A disconnect missed during planned maintenance is not an outage.
+    let suspended = state.in_maintenance(&report_device_id, now);
+    if was_reconnected {
+        let key = format!("offline:{report_device_id}");
+        state.with_history(|history| {
+            if let Some((_, last_seen)) = missed_disconnect.as_ref().filter(|_| !suspended) { history.open(&key, "offline", &report_device_id, &host_name, "offline", 0.0, 0.0, "", *last_seen); }
+            history.close(&key, now, "reconnected")
+        });
+    }
+    if let Ok(mut data) = state.data.lock() {
+        if let Some((old_ip, _)) = &missed_disconnect {
+            push_audit(&state.config_dir, &mut data, "client_disconnected", &report_device_id, &host_name, old_ip, "detail.missedTimeout", now);
+        }
+        if should_log_connection {
+            let detail = if was_reconnected { "detail.reconnected" } else { "detail.newSession" };
+            push_audit(&state.config_dir, &mut data, "client_connected", &report_device_id, &host_name, &source_ip, detail, now);
+        }
+        let sample = PerformanceSample {
+            timestamp: now, trace_id: trace_id.clone(), route: route.clone(), app_version: report.metrics.agent_version.clone().unwrap_or_default(),
+            device_id: report_device_id.clone(), host_name: host_name.clone(), cpu_percent: report.metrics.cpu_percent,
+            ram_percent: report.metrics.ram_percent, disk_percent: latest_disk_percent(&report.metrics), ingest_ms: elapsed,
+        };
+        append_sample(&state.config_dir, &mut data, sample);
+    }
+    if missed_disconnect.is_some() && !suspended {
+        let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host_name} was offline and has reconnected."), format!("⚠️ Veille-Parc · {host_name} a été hors ligne puis s'est reconnecté."));
+        notify(state, "offline", &format!("offline:{report_device_id}"), message, false);
+    }
+    evaluate_performance(state, &report_device_id, &host_name, now);
+    200
+}
+
+/// HTTPS reports only, when the administrator asked for it: plain HTTP reports are refused.
+fn https_reports_required(state: &AdminState) -> bool { state.prefs.lock().is_ok_and(|prefs| prefs.require_https_reports) }
+
 fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
     let started = Instant::now();
     let now = now_secs();
@@ -2092,75 +2209,23 @@ fn handle_request(state: &AdminState, mut request: tiny_http::Request) {
     } else if request.method() != &tiny_http::Method::Post || route != "/api/report" {
         state_code = 404;
         tiny_http::Response::from_string("Not found").with_status_code(404)
+    } else if https_reports_required(state) {
+        state_code = 403;
+        tiny_http::Response::from_string("HTTPS required").with_status_code(403)
     } else {
-        let expected = format!("Bearer {}", state.token);
-        let authorized = request.headers().iter().any(|header| header.field.equiv("Authorization") && constant_time_eq(header.value.as_str().as_bytes(), expected.as_bytes()));
-        if !authorized {
+        let presented = request.headers().iter().find(|header| header.field.equiv("Authorization")).map(|header| header.value.as_str().to_owned()).unwrap_or_default();
+        if !report_authorized(state, &presented, &source_ip, now) {
             state_code = 401;
-            record_auth_failure(state, &source_ip, now, false);
             tiny_http::Response::from_string("Unauthorized").with_status_code(401)
         } else if request.body_length().is_some_and(|length| length as u64 > MAX_REPORT_BYTES) {
             state_code = 413;
             tiny_http::Response::from_string("Report too large").with_status_code(413)
         } else {
             // Lecture bornée : un client ne peut pas saturer la mémoire avec un corps sans Content-Length.
-            let mut body = String::new();
-            let read = request.as_reader().take(MAX_REPORT_BYTES + 1).read_to_string(&mut body);
-            let parsed = read.ok().filter(|size| (*size as u64) <= MAX_REPORT_BYTES).and_then(|_| serde_json::from_str::<ClientReport>(&body).ok());
-            match parsed.filter(|report| !report.device_id.trim().is_empty() && report.device_id.len() <= 128) {
-                Some(mut report) => {
-                    clean_agent_fields(&mut report.metrics);
-                    state_code = 200;
-                    let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                    let report_device_id = report.device_id.clone();
-                    let host_name = report.metrics.host_name.clone();
-                    let mut should_log_connection = true;
-                    let mut was_reconnected = false;
-                    let mut missed_disconnect = None;
-                    if let Ok(mut clients) = state.clients.lock() {
-                        if let Some(previous) = clients.get(&report_device_id) {
-                            was_reconnected = !previous.online || now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS;
-                            should_log_connection = was_reconnected;
-                            if previous.online && now.saturating_sub(previous.last_seen) > OFFLINE_AFTER_SECS {
-                                missed_disconnect = Some((previous.source_ip.clone(), previous.last_seen));
-                            }
-                        }
-                        clients.insert(report_device_id.clone(), ClientRecord { metrics: report.metrics.clone(), last_seen: now, online: true, source_ip: source_ip.clone() });
-                        if should_log_connection { state.clients_dirty.store(true, Ordering::SeqCst); }
-                    }
-                    // A disconnect missed during planned maintenance is not an outage.
-                    let suspended = state.in_maintenance(&report_device_id, now);
-                    if was_reconnected {
-                        let key = format!("offline:{report_device_id}");
-                        state.with_history(|history| {
-                            if let Some((_, last_seen)) = missed_disconnect.as_ref().filter(|_| !suspended) { history.open(&key, "offline", &report_device_id, &host_name, "offline", 0.0, 0.0, "", *last_seen); }
-                            history.close(&key, now, "reconnected")
-                        });
-                    }
-                    if let Ok(mut data) = state.data.lock() {
-                        if let Some((old_ip, _)) = &missed_disconnect {
-                            push_audit(&state.config_dir, &mut data, "client_disconnected", &report_device_id, &host_name, old_ip, "detail.missedTimeout", now);
-                        }
-                        if should_log_connection {
-                            let detail = if was_reconnected { "detail.reconnected" } else { "detail.newSession" };
-                            push_audit(&state.config_dir, &mut data, "client_connected", &report_device_id, &host_name, &source_ip, detail, now);
-                        }
-                        let sample = PerformanceSample {
-                            timestamp: now, trace_id: trace_id.clone(), route: route.clone(), app_version: report.metrics.agent_version.clone().unwrap_or_default(),
-                            device_id: report_device_id.clone(), host_name: host_name.clone(), cpu_percent: report.metrics.cpu_percent,
-                            ram_percent: report.metrics.ram_percent, disk_percent: latest_disk_percent(&report.metrics), ingest_ms: elapsed,
-                        };
-                        append_sample(&state.config_dir, &mut data, sample);
-                    }
-                    if missed_disconnect.is_some() && !suspended {
-                        let message = tr(&state.lang(), format!("⚠️ Veille-Parc · {host_name} was offline and has reconnected."), format!("⚠️ Veille-Parc · {host_name} a été hors ligne puis s'est reconnecté."));
-                        notify(state, "offline", &format!("offline:{report_device_id}"), message, false);
-                    }
-                    evaluate_performance(state, &report_device_id, &host_name, now);
-                    tiny_http::Response::from_string("ok")
-                }
-                None => { state_code = 400; tiny_http::Response::from_string("Invalid report").with_status_code(400) }
-            }
+            let mut body = Vec::new();
+            let read = request.as_reader().take(MAX_REPORT_BYTES + 1).read_to_end(&mut body);
+            state_code = if read.is_ok_and(|size| (size as u64) <= MAX_REPORT_BYTES) { accept_report(state, &body, &source_ip, &route, &trace_id, started, now) } else { 400 };
+            if state_code == 200 { tiny_http::Response::from_string("ok") } else { tiny_http::Response::from_string("Invalid report").with_status_code(400) }
         }
     };
     let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -2204,22 +2269,30 @@ fn handle_tls_request(state: &AdminState, request: &mobile_tls::Request) -> mobi
     let started = Instant::now();
     let now = now_secs();
     let source_ip = request.source_ip.to_canonical().to_string();
-    let known = request.path == "/api/mobile/overview";
-    let (status, body) = if known && request.method == "GET" {
-        mobile_overview(state, &request.authorization, &source_ip, now, true)
-    } else {
-        (404, r#"{"error":"not-found"}"#.into())
-    };
-    // Fixed labels: a path sent by an unknown client never becomes a new route in the statistics.
-    let route = if known { "HTTPS /api/mobile/overview" } else { "HTTPS (other)" };
-    let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    // Fixed labels: a path sent by an unknown client never becomes a new route in the statistics.
+    let (route, status, body) = match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/api/mobile/overview") => {
+            let (status, body) = mobile_overview(state, &request.authorization, &source_ip, now, true);
+            ("HTTPS /api/mobile/overview", status, body)
+        }
+        ("POST", "/api/report") => {
+            let route = "HTTPS /api/report";
+            let (status, body) = if !report_authorized(state, &request.authorization, &source_ip, now) { (401, r#"{"error":"unauthorized"}"#) }
+                else if accept_report(state, &request.body, &source_ip, route, &trace_id, started, now) == 200 { (200, r#"{"ok":true}"#) }
+                else { (400, r#"{"error":"invalid-report"}"#) };
+            (route, status, body.to_string())
+        }
+        _ => ("HTTPS (other)", 404, r#"{"error":"not-found"}"#.into()),
+    };
+    let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     if let Ok(mut data) = state.data.lock() { add_request_metric(&state.config_dir, &mut data, now, &trace_id, route, status, elapsed); }
+    if route == "HTTPS /api/report" { evaluate_receiver_performance(state, now); }
     mobile_tls::Response { status, body }
 }
 
-/// Starts the HTTPS endpoint for the phone app. The certificate is created on first start.
-/// If it cannot start, the console works as before and the phone app keeps using plain HTTP.
+/// Starts the HTTPS endpoint for the phone app and the reports. The certificate is created on
+/// first start. If it cannot start, the console works as before over plain HTTP.
 fn start_mobile_tls(state: Arc<AdminState>) {
     thread::spawn(move || {
         let identity = match mobile_tls::load_or_create(&state.config_dir, |path, bytes| write_private(path, bytes)) {
@@ -2236,7 +2309,7 @@ fn start_mobile_tls(state: Arc<AdminState>) {
         };
         if let Ok(mut tls) = state.mobile_tls.lock() { *tls = Some(identity.fingerprint.clone()); }
         let handler_state = state.clone();
-        mobile_tls::serve(listener, config, MAX_IN_FLIGHT_REQUESTS, move |request| handle_tls_request(&handler_state, request));
+        mobile_tls::serve(listener, config, MAX_IN_FLIGHT_REQUESTS, MAX_REPORT_BYTES as usize, move |request| handle_tls_request(&handler_state, request));
     });
 }
 
@@ -2300,7 +2373,7 @@ fn main() {
             save_export, get_metric_aggregates, get_agent_baseline, get_kpis, get_sla, save_sla_target,
             begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes, set_appearance,
             list_users, create_user, set_user_role, set_user_disabled, reset_user_password, unlock_user, reset_user_2fa, delete_user, set_security_policy,
-            get_audit_log, set_audit_retention, create_backup, restore_backup
+            get_audit_log, set_audit_retention, create_backup, restore_backup, set_https_reports, get_report_security
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -2628,7 +2701,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handler_state = state.clone();
-        thread::spawn(move || mobile_tls::serve(listener, config, 4, move |request| handle_tls_request(&handler_state, request)));
+        thread::spawn(move || mobile_tls::serve(listener, config, 4, MAX_REPORT_BYTES as usize, move |request| handle_tls_request(&handler_state, request)));
         let token = {
             let mut access = state.mobile.lock().unwrap();
             access.enabled = true;
@@ -2641,12 +2714,35 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(body).unwrap()["admin"]["hostName"].is_string());
         let wrong = https_get(address, &identity.fingerprint, "GET /api/mobile/overview HTTP/1.1\r\nAuthorization: Bearer nope\r\n\r\n").unwrap();
         assert!(wrong.starts_with("HTTP/1.1 401 "), "{wrong}");
-        let report = https_get(address, &identity.fingerprint, "POST /api/report HTTP/1.1\r\nContent-Length: 0\r\n\r\n").unwrap();
-        assert!(report.starts_with("HTTP/1.1 404 "), "reports are not accepted on the HTTPS endpoint yet");
+        // Reports from computers, with the pairing code.
+        let body = report_body("pc-tls", "PC-TLS");
+        let post = |token: &str, body: &str| https_get(address, &identity.fingerprint, &format!("POST /api/report HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap();
+        let accepted = post(&state.token, &body);
+        assert!(accepted.starts_with("HTTP/1.1 200 "), "{accepted}");
+        let client = state.clients.lock().unwrap()["pc-tls"].clone();
+        assert!(client.secure && client.online);
+        assert!(post("wrong-code", &body).starts_with("HTTP/1.1 401 "));
+        assert!(post(&state.token, "{").starts_with("HTTP/1.1 400 "));
+        let too_large = https_get(address, &identity.fingerprint, &format!("POST /api/report HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_REPORT_BYTES + 1)).unwrap();
+        assert!(too_large.starts_with("HTTP/1.1 413 "), "{too_large}");
+        let no_length = https_get(address, &identity.fingerprint, "POST /api/report HTTP/1.1\r\n\r\n").unwrap();
+        assert!(no_length.starts_with("HTTP/1.1 411 "), "{no_length}");
+        assert!(https_get(address, &identity.fingerprint, "GET /api/report HTTP/1.1\r\n\r\n").unwrap().starts_with("HTTP/1.1 404 "));
         let other_pin = "00:".repeat(31) + "00";
         assert!(https_get(address, &other_pin, &overview).is_err(), "a phone that pinned another certificate refuses this one");
         let routes: Vec<String> = state.data.lock().unwrap().requests.iter().map(|item| item.route.clone()).collect();
-        assert!(routes.contains(&"HTTPS /api/mobile/overview".to_string()) && routes.contains(&"HTTPS (other)".to_string()));
+        assert!(routes.contains(&"HTTPS /api/mobile/overview".to_string()) && routes.contains(&"HTTPS (other)".to_string()) && routes.contains(&"HTTPS /api/report".to_string()));
+    }
+
+    #[test]
+    fn plain_http_reports_can_be_refused() {
+        let state = test_state();
+        let address = start_test_server(&state);
+        assert_eq!(post(address, &state.token, &report_body("pc-a", "PCA")), 200);
+        assert!(!state.clients.lock().unwrap()["pc-a"].secure);
+        state.prefs.lock().unwrap().require_https_reports = true;
+        assert_eq!(post(address, &state.token, &report_body("pc-a", "PCA")), 403);
+        assert_eq!(check_code("3A:9F:C2:71:0B:5E:D4:18:6A:E0"), "3A9F C271 0B5E D418");
     }
 
     #[test]
@@ -2711,7 +2807,7 @@ mod tests {
     fn known_clients_survive_restart_as_offline() {
         let state = test_state();
         let metrics: LocalMetrics = serde_json::from_value(serde_json::from_str::<serde_json::Value>(&report_body("pc-3", "PC3")).unwrap()["metrics"].clone()).unwrap();
-        state.clients.lock().unwrap().insert("pc-3".into(), ClientRecord { metrics, last_seen: 42, online: true, source_ip: "10.0.0.3".into() });
+        state.clients.lock().unwrap().insert("pc-3".into(), ClientRecord { metrics, last_seen: 42, online: true, source_ip: "10.0.0.3".into(), secure: false });
         state.clients_dirty.store(true, Ordering::SeqCst);
         save_clients_if_dirty(&state);
         let loaded = load_clients(&state.config_dir);

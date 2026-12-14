@@ -109,7 +109,9 @@ Each client sends its kind and version with its reports (Linux client 0.3.0 or l
 
 ## Add a Linux client
 
-The admin application listens for client reports on TCP port `38741` and shows a pairing code in **Pair a client**. The code is created automatically on first launch and kept in the configuration folder. In the firewall, allow this port only from the trusted local network. Port `38742` is the phone app's HTTPS endpoint (see [Phone app](#phone-app-android)). HTTP reports are not encrypted: do not expose this port to the Internet or to a public network.
+The admin application shows a pairing code in **Pair a client**. The code is created automatically on first launch and kept in the configuration folder. Reports arrive over HTTPS on TCP port `38742`, with the console's own certificate, also used by the phone app (see [Phone app](#phone-app-android)), and over plain HTTP on `38741` for older clients. In the firewall, allow both ports only from the trusted local network, never from the Internet.
+
+**Encrypted reports:** **Pair a client → Encrypted reports** shows the HTTPS port, the certificate fingerprint and a 16-character **check code** (its first 8 bytes). Typed into a client at pairing, the check code makes it accept only this console's certificate; without it, the client trusts the first certificate it sees and keeps it. Linux 0.4, Windows 0.5 and Android 1.2 clients and later report over HTTPS; an expanded PC shows whether its reports are encrypted, and the section counts the computers still on plain HTTP. **Refuse reports over plain HTTP** then makes HTTPS mandatory. Older clients stop reporting until they are updated.
 
 The Linux client is in `client-linux/` (see [its README](client-linux/README.md)). It sends CPU, RAM, volumes, network status, IP/netmask/MAC and uptime every five seconds. It does not collect files or processes and does not scan the network. After 15 seconds without a report, the computer appears offline. An offline computer can be removed from its details (**Remove this computer from the list**); it reappears if it sends a new report.
 
