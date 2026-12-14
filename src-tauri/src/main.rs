@@ -4,6 +4,7 @@ mod account;
 mod channels;
 mod history;
 mod inventory;
+mod kpi;
 mod maintenance;
 mod mobile_tls;
 mod tickets;
@@ -306,6 +307,8 @@ struct AdminState {
     tickets: Arc<Mutex<tickets::Tickets>>,
     /// SHA-256 fingerprint of the HTTPS certificate, set once the HTTPS endpoint is listening.
     mobile_tls: Arc<Mutex<Option<String>>>,
+    /// Service level targets by location.
+    sla: Arc<Mutex<kpi::SlaTargets>>,
 }
 
 impl AdminState {
@@ -901,6 +904,53 @@ fn save_device_profile(state: tauri::State<'_, AdminState>, device_id: String, h
 }
 
 /// Incidents of the last `days` days (1–366), still-open ones included, newest first.
+#[tauri::command]
+fn get_kpis(state: tauri::State<'_, AdminState>, days: Option<u64>) -> Result<kpi::Kpis, String> {
+    require_auth(&state)?;
+    Ok(kpis_for(&state, days.unwrap_or(30).clamp(1, 180), now_secs()))
+}
+
+/// Indicators over the last `days` days for the devices the console knows now, by location.
+fn kpis_for(state: &AdminState, days: u64, now: u64) -> kpi::Kpis {
+    let profiles = state.profiles.lock().map(|profiles| profiles.clone()).unwrap_or_default();
+    let devices: HashMap<String, String> = state.clients.lock().map(|clients| clients.keys()
+        .map(|id| (id.clone(), profiles.get(id).map(|profile| profile.group.trim().to_owned()).unwrap_or_else(|| kpi::NO_LOCATION.to_owned())))
+        .collect()).unwrap_or_default();
+    let targets = state.sla.lock().map(|targets| targets.clone()).unwrap_or_default();
+    let tickets = state.tickets.lock().map(|tickets| tickets.list.clone()).unwrap_or_default();
+    let history = state.history.lock();
+    let records = history.as_ref().map(|history| history.records.as_slice()).unwrap_or(&[]);
+    kpi::compute(records, &tickets, &devices, &targets, days * 86_400, now)
+}
+
+#[tauri::command]
+fn get_sla(state: tauri::State<'_, AdminState>) -> Result<kpi::SlaTargets, String> {
+    require_auth(&state)?;
+    Ok(state.sla.lock().map(|targets| targets.clone()).unwrap_or_default())
+}
+
+/// Sets the targets of a location, or removes them with `target: None`.
+#[tauri::command]
+fn save_sla_target(state: tauri::State<'_, AdminState>, location: String, target: Option<kpi::SlaTarget>) -> Result<(), String> {
+    require_auth(&state)?;
+    let location = location.trim().to_owned();
+    if location.chars().count() > 60 || location.chars().any(char::is_control) { return Err("error.inventoryInvalid".into()); }
+    if let Some(target) = &target { kpi::validate(target)?; }
+    {
+        let mut targets = state.sla.lock().map_err(|_| "error.settingsSave".to_string())?;
+        match &target { Some(target) => { targets.insert(location.clone(), target.clone()); } None => { targets.remove(&location); } }
+        kpi::save_sla(&state.config_dir, &targets, |path, bytes| write_private(path, bytes))?;
+    }
+    let username = admin_name(&state);
+    let name = if location.is_empty() { "—".to_string() } else { location };
+    let details = match target {
+        Some(target) => format!("detail.slaSet|{name} · {} % · {} h", target.availability, target.restore_hours),
+        None => format!("detail.slaRemoved|{name}"),
+    };
+    audit(&state, "sla_changed", &username, &details);
+    Ok(())
+}
+
 #[tauri::command]
 fn get_incident_history(state: tauri::State<'_, AdminState>, days: Option<u64>) -> Result<Vec<history::IncidentRecord>, String> {
     require_auth(&state)?;
@@ -1839,7 +1889,8 @@ fn main() {
             let history = Arc::new(Mutex::new(history::History::load(&config_dir, now)));
             let maintenance = Arc::new(Mutex::new(maintenance::load(&config_dir)));
             let tickets = Arc::new(Mutex::new(tickets::Tickets::load(&config_dir)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history, maintenance, tickets, mobile_tls: Arc::new(Mutex::new(None)) });
+            let sla = Arc::new(Mutex::new(kpi::load_sla(&config_dir)));
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history, maintenance, tickets, mobile_tls: Arc::new(Mutex::new(None)), sla });
             start_receiver(state.clone()); start_mobile_tls(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
@@ -1853,7 +1904,7 @@ fn main() {
             get_device_profiles, save_device_profile, get_incident_history,
             get_maintenance, start_maintenance, end_maintenance,
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
-            save_export, get_metric_aggregates, get_agent_baseline,
+            save_export, get_metric_aggregates, get_agent_baseline, get_kpis, get_sla, save_sla_target,
             begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes, set_appearance
         ])
         .run(tauri::generate_context!())
@@ -1909,6 +1960,7 @@ mod tests {
             maintenance: Arc::new(Mutex::new(HashMap::new())),
             tickets: Arc::new(Mutex::new(tickets::Tickets::default())),
             mobile_tls: Arc::new(Mutex::new(None)),
+            sla: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
