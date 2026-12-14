@@ -620,3 +620,12 @@ body.gated .gate-hide { display: none !important; }
 .secure-reports { margin-top: 16px; }
 .secure-reports .mobile-head > div { flex: 1; }
 .secure-reports code.fingerprint { display: block; font-size: 11px; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+
+/* ---------- Phones with their own codes ---------- */
+.phones-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin: 18px 0 10px; }
+.phones-table { min-width: 720px; }
+.phones-table td { vertical-align: middle; }
+.phone-pairing { display: flex; gap: 18px; align-items: flex-start; margin-bottom: 12px; }
+.phone-pairing ol { margin: 0; padding-left: 18px; color: var(--text-soft); font-size: 13px; line-height: 1.6; }
+.phone-code { display: block; margin: 4px 0 12px; font-size: 15px; letter-spacing: 0.06em; word-break: break-all; }
+@media (max-width: 720px) { .phone-pairing { flex-direction: column; } }
