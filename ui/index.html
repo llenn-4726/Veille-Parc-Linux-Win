@@ -159,8 +159,14 @@
             <div id="mobileDetails" hidden>
               <div class="mobile-fields">
                 <div><div class="metric-label" data-i18n="mobile.address"></div><div id="mobileAddress" class="address-list"></div></div>
-                <div><div class="metric-label" data-i18n="mobile.code"></div><div class="token-row"><code id="mobileToken"></code><button id="copyMobileToken" type="button" data-i18n="pairing.copy"></button></div></div>
               </div>
+              <div class="phones-head">
+                <div><div class="metric-label" data-i18n="phones.title"></div><p class="settings-help" data-i18n="phones.help"></p></div>
+                <button class="primary-button" id="addPhone" type="button" data-i18n="phones.add"></button>
+              </div>
+              <div class="table-wrap"><table class="data-table phones-table"><thead><tr><th data-i18n="phones.name"></th><th data-i18n="phones.added"></th><th data-i18n="phones.lastUsed"></th><th data-i18n="phones.expires"></th><th></th></tr></thead><tbody id="phoneRows"></tbody></table></div>
+              <p id="phonesSharedHint" class="settings-help" data-i18n="phones.sharedHint" hidden></p>
+              <p id="phonesStatus" class="channel-status" role="status"></p>
               <p class="settings-help" data-i18n="mobile.codeHint"></p>
               <div class="mobile-secure">
                 <div id="mobileTlsFields" class="mobile-fields">
@@ -171,7 +177,7 @@
                 <label class="remote-toggle"><input type="checkbox" id="mobileRemote" /><span><strong data-i18n="mobile.remote"></strong><small id="mobileRemoteHint"></small></span></label>
               </div>
             </div>
-            <div class="settings-actions"><button id="mobileToggle" class="primary-button" type="button"></button><button id="mobileRegenerate" class="secondary-button" type="button" data-i18n="mobile.regenerate" hidden></button><span id="mobileStatus" role="status"></span></div>
+            <div class="settings-actions"><button id="mobileToggle" class="primary-button" type="button"></button><span id="mobileStatus" role="status"></span></div>
           </div>
         </section>
 
@@ -410,6 +416,41 @@
           <button class="secondary-button" type="button" id="maintenanceCancel" data-i18n="channel.cancel"></button>
         </div>
       </form>
+    </dialog>
+
+    <!-- New phone: name and expiry, then its code and QR code, shown once. -->
+    <dialog id="phoneDialog" class="channel-dialog small-dialog">
+      <form id="phoneForm" autocomplete="off">
+        <div class="channel-dialog-head"><h3 data-i18n="phones.addTitle"></h3></div>
+        <label class="setting-field"><span data-i18n="phones.name"></span><input id="phoneName" maxlength="40" required data-i18n-placeholder="phones.nameHint" /></label>
+        <label class="setting-field"><span data-i18n="phones.validity"></span>
+          <select id="phoneDays"><option value="30" data-i18n="phones.days30"></option><option value="90" data-i18n="phones.days90"></option><option value="365" data-i18n="phones.days365"></option><option value="0" data-i18n="phones.noExpiry"></option></select></label>
+        <label class="setting-field" id="phoneHostField"><span data-i18n="phones.host"></span><select id="phoneHost"></select></label>
+        <p id="phoneDialogStatus" class="channel-status status-error" role="status"></p>
+        <div class="settings-actions">
+          <button class="primary-button" type="submit" data-i18n="phones.create"></button>
+          <button class="secondary-button" type="button" id="phoneCancel" data-i18n="channel.cancel"></button>
+        </div>
+      </form>
+      <div id="phoneResult" hidden>
+        <div class="channel-dialog-head"><h3 id="phoneResultTitle"></h3></div>
+        <div class="phone-pairing">
+          <div id="phoneQr" class="tfa-qr" role="img" data-i18n-aria="phones.qrLabel"></div>
+          <ol>
+            <li data-i18n="phones.step1"></li>
+            <li data-i18n="phones.step2"></li>
+            <li data-i18n="phones.step3"></li>
+          </ol>
+        </div>
+        <div class="metric-label" data-i18n="phones.code"></div>
+        <code id="phoneCode" class="phone-code"></code>
+        <label class="setting-field"><span data-i18n="phones.link"></span><input id="phoneLink" class="mono-input" readonly /></label>
+        <p class="tfa-warning" data-i18n="phones.once"></p>
+        <div class="settings-actions">
+          <button class="secondary-button" type="button" id="phoneCopyLink" data-i18n="phones.copyLink"></button>
+          <button class="primary-button" type="button" id="phoneDone" data-i18n="phones.done"></button>
+        </div>
+      </div>
     </dialog>
 
     <!-- New account, or temporary password of an existing one. -->

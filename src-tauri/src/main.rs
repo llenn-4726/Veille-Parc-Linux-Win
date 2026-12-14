@@ -8,6 +8,7 @@ mod inventory;
 mod kpi;
 mod maintenance;
 mod mobile_tls;
+mod phones;
 mod tickets;
 mod totp;
 
@@ -351,32 +352,36 @@ const MOBILE_ACCESS_FILE: &str = "mobile-access.json";
 /// A phone that has not polled for this long is logged again as a new connection.
 const MOBILE_SESSION_GAP_SECS: u64 = 10 * 60;
 
-/// Read-only access to the fleet for the Android app. Off by default, with its own code:
+/// Read-only access to the fleet for the Android app. Off by default, with one code per phone:
 /// the pairing code lets a computer send reports, it must not also reveal the whole fleet.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct MobileAccess {
     enabled: bool,
+    /// Shared code of consoles before 0.4. Turned into a phone entry when loaded.
+    #[serde(skip_serializing_if = "String::is_empty")]
     token: String,
     /// Off: only phones on the local network (or a VPN) are answered. On: phones from other
     /// networks are answered too, but only over HTTPS.
     allow_remote: bool,
-    #[serde(skip)]
-    last_seen: HashMap<String, u64>,
+    phones: Vec<phones::Phone>,
 }
 
-impl Default for MobileAccess {
-    fn default() -> Self { Self { enabled: false, token: new_mobile_token(), allow_remote: false, last_seen: HashMap::new() } }
-}
-
-fn new_mobile_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]) }
-
-fn load_mobile_access(config_dir: &Path) -> MobileAccess {
+fn load_mobile_access(config_dir: &Path, now: u64) -> MobileAccess {
     let path = config_dir.join(MOBILE_ACCESS_FILE);
-    match fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<MobileAccess>(&text).ok()).filter(|access| access.token.len() >= 16) {
-        Some(access) => access,
-        None => { let access = MobileAccess::default(); let _ = save_mobile_access(config_dir, &access); access }
+    let Some(mut access) = fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<MobileAccess>(&text).ok()) else {
+        let access = MobileAccess::default();
+        let _ = save_mobile_access(config_dir, &access);
+        return access;
+    };
+    // Phones paired with the shared code keep working until an administrator revokes it.
+    if !access.token.is_empty() {
+        let token_hash = phones::hash(&access.token);
+        access.phones.push(phones::Phone { id: uuid::Uuid::new_v4().simple().to_string(), name: phones::SHARED_CODE_NAME.into(), token_hash, created_at: now, created_by: String::new(), expires_at: 0, last_used: 0, last_ip: String::new() });
+        access.token.clear();
+        let _ = save_mobile_access(config_dir, &access);
     }
+    access
 }
 
 fn save_mobile_access(config_dir: &Path, access: &MobileAccess) -> Result<(), String> {
@@ -386,7 +391,11 @@ fn save_mobile_access(config_dir: &Path, access: &MobileAccess) -> Result<(), St
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MobileAccessInfo { enabled: bool, token: String, port: u16, tls_port: Option<u16>, fingerprint: Option<String>, allow_remote: bool }
+struct PhoneInfo { id: String, name: String, shared: bool, created_at: u64, created_by: String, expires_at: u64, expired: bool, last_used: u64, last_ip: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileAccessInfo { enabled: bool, port: u16, tls_port: Option<u16>, fingerprint: Option<String>, allow_remote: bool, phones: Vec<PhoneInfo> }
 
 /// Addresses that cannot come straight from the Internet: private ranges, loopback, link-local,
 /// and 100.64.0.0/10 (carrier-grade NAT, also used by Tailscale and other VPNs). IPv6: loopback,
@@ -1224,9 +1233,15 @@ fn get_mobile_access(state: tauri::State<'_, AdminState>) -> Result<MobileAccess
     require_role(&state, Role::Admin)?;
     let access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
     let fingerprint = state.mobile_tls.lock().ok().and_then(|tls| tls.clone());
+    let now = now_secs();
+    let mut phones: Vec<PhoneInfo> = access.phones.iter().map(|phone| PhoneInfo {
+        id: phone.id.clone(), name: phone.name.clone(), shared: phone.name == phones::SHARED_CODE_NAME, created_at: phone.created_at, created_by: phone.created_by.clone(),
+        expires_at: phone.expires_at, expired: phone.expired(now), last_used: phone.last_used, last_ip: phone.last_ip.clone(),
+    }).collect();
+    phones.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(MobileAccessInfo {
-        enabled: access.enabled, token: access.token.clone(), port: RECEIVER_PORT,
-        tls_port: fingerprint.as_ref().map(|_| MOBILE_TLS_PORT), fingerprint, allow_remote: access.allow_remote,
+        enabled: access.enabled, port: RECEIVER_PORT,
+        tls_port: fingerprint.as_ref().map(|_| MOBILE_TLS_PORT), fingerprint, allow_remote: access.allow_remote, phones,
     })
 }
 
@@ -1259,19 +1274,53 @@ fn set_mobile_access(state: tauri::State<'_, AdminState>, enabled: bool) -> Resu
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhonePairing { id: String, name: String, code: String, link: String, qr_svg: String }
+
+/// Adds a phone with its own code, valid for `days` days (0: no expiry). The code is shown once,
+/// as text and as a QR code of the pairing link for `host` (an address of this computer).
 #[tauri::command]
-fn regenerate_mobile_token(state: tauri::State<'_, AdminState>) -> Result<String, String> {
-    require_role(&state, Role::Admin)?;
-    let token = {
+fn add_phone(state: tauri::State<'_, AdminState>, name: String, days: u64, host: String) -> Result<PhonePairing, String> {
+    let admin = require_role(&state, Role::Admin)?;
+    let name = phones::validate_name(&name)?;
+    if days > 730 { return Err("error.phoneExpiry".into()); }
+    let host: std::net::IpAddr = host.trim().parse().map_err(|_| "error.phoneHost".to_string())?;
+    let code = phones::new_code()?;
+    let now = now_secs();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    {
         let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
-        access.token = new_mobile_token();
-        access.last_seen.clear();
+        if access.phones.len() >= phones::MAX_PHONES { return Err(format!("error.tooManyPhones|{}", phones::MAX_PHONES)); }
+        if access.phones.iter().any(|phone| phone.name.eq_ignore_ascii_case(&name)) { return Err("error.phoneExists".into()); }
+        access.phones.push(phones::Phone {
+            id: id.clone(), name: name.clone(), token_hash: phones::hash(&code), created_at: now, created_by: admin.clone(),
+            expires_at: if days == 0 { 0 } else { now + days * DAY_SECS }, last_used: 0, last_ip: String::new(),
+        });
         save_mobile_access(&state.config_dir, &access)?;
-        access.token.clone()
+    }
+    let fingerprint = state.mobile_tls.lock().ok().and_then(|tls| tls.clone());
+    let link = phones::pairing_link(&host.to_string(), RECEIVER_PORT, fingerprint.as_ref().map(|_| MOBILE_TLS_PORT), fingerprint.as_deref(), &code, &name);
+    let qr_svg = totp::qr_svg(&link)?;
+    let detail = if days == 0 { format!("detail.phoneAdded|{name}") } else { format!("detail.phoneAddedFor|{name} · {days}") };
+    audit(&state, "phone_added", &admin, &detail);
+    Ok(PhonePairing { id, name, code, link, qr_svg })
+}
+
+/// Revokes one phone: its code stops working at once, the other phones are not affected.
+#[tauri::command]
+fn revoke_phone(state: tauri::State<'_, AdminState>, id: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    let removed = {
+        let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
+        let index = access.phones.iter().position(|phone| phone.id == id).ok_or_else(|| "error.phoneUnknown".to_string())?;
+        let removed = access.phones.remove(index);
+        save_mobile_access(&state.config_dir, &access)?;
+        removed
     };
-    let username = admin_name(&state);
-    audit(&state, "mobile_code_regenerated", &username, "detail.mobileRegenerated");
-    Ok(token)
+    let name = if removed.name == phones::SHARED_CODE_NAME { "detail.phoneShared".to_string() } else { format!("detail.phone|{}", removed.name) };
+    audit(&state, "phone_revoked", &admin, &name);
+    Ok(())
 }
 
 fn admin_name(state: &AdminState) -> String {
@@ -2087,17 +2136,24 @@ fn mobile_overview(state: &AdminState, presented: &str, source_ip: &str, now: u6
         // Network first: a refused address does not even learn whether phone access is on.
         if let Some(reason) = remote_refusal(&access, source_ip, secure) { return (403, format!(r#"{{"error":"{reason}"}}"#)); }
         if !access.enabled { return (403, r#"{"error":"disabled"}"#.into()); }
-        let expected = format!("Bearer {}", access.token);
-        if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        let Some(index) = phones::find_index(&access.phones, presented) else {
             drop(access);
             record_auth_failure(state, source_ip, now, true);
             return (401, r#"{"error":"unauthorized"}"#.into());
-        }
-        let previous = access.last_seen.insert(source_ip.to_owned(), now);
-        previous.is_none_or(|seen| now.saturating_sub(seen) > MOBILE_SESSION_GAP_SECS)
+        };
+        if access.phones[index].expired(now) { return (401, r#"{"error":"expired"}"#.into()); }
+        let phone = &mut access.phones[index];
+        let new_session = now.saturating_sub(phone.last_used) > MOBILE_SESSION_GAP_SECS || phone.last_ip != source_ip;
+        phone.last_used = now;
+        phone.last_ip = source_ip.to_owned();
+        let name = phone.name.clone();
+        // Saved once per session, not at every poll.
+        if new_session { let _ = save_mobile_access(&state.config_dir, &access); }
+        new_session.then_some(name)
     };
-    if new_session {
-        if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "mobile_connected", "", "", source_ip, "detail.mobileConnected", now); }
+    if let Some(name) = new_session {
+        let detail = if name == phones::SHARED_CODE_NAME { "detail.mobileConnectedShared".to_string() } else { format!("detail.mobileConnectedAs|{name}") };
+        if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "mobile_connected", "", "", source_ip, &detail, now); }
     }
     let overview = MobileOverview {
         generated_at: now,
@@ -2347,7 +2403,7 @@ fn main() {
             let data = Arc::new(Mutex::new(load_runtime(&config_dir, now, audit_days)));
             if let (Some((count, user)), Ok(mut data)) = (restored, data.lock()) { push_audit_by(&config_dir, &mut data, &user, "backup_restored", "", "", "", &format!("detail.backupRestored|{count}"), now); }
             let prefs = Arc::new(Mutex::new(load_preferences(&config_dir)));
-            let mobile = Arc::new(Mutex::new(load_mobile_access(&config_dir)));
+            let mobile = Arc::new(Mutex::new(load_mobile_access(&config_dir, now)));
             let profiles = Arc::new(Mutex::new(inventory::load(&config_dir)));
             let history = Arc::new(Mutex::new(history::History::load(&config_dir, now)));
             let maintenance = Arc::new(Mutex::new(maintenance::load(&config_dir)));
@@ -2366,7 +2422,7 @@ fn main() {
             get_performance_history, get_server_performance_history, get_recent_requests, get_performance_overview, get_active_incidents,
             get_notification_settings, save_notification_settings, send_test_notification, test_channel, telegram_detect_chats,
             get_auth_status, create_admin_account, login, logout, touch_session, change_password, set_language, set_auto_lock,
-            get_mobile_access, set_mobile_access, regenerate_mobile_token, set_mobile_remote,
+            get_mobile_access, set_mobile_access, add_phone, revoke_phone, set_mobile_remote,
             get_device_profiles, save_device_profile, get_incident_history,
             get_maintenance, start_maintenance, end_maintenance,
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
@@ -2609,7 +2665,7 @@ mod tests {
             "deviceKind": "phone", "batteryPercent": 76, "batteryCharging": false
         }}).to_string();
         assert_eq!(post(address, &state.token, &phone), 200);
-        let mobile_token = state.mobile.lock().unwrap().token.clone();
+        let mobile_token = add_test_phone(&state, "Pixel", 0);
         assert_eq!(get(address, "/api/mobile/overview", &mobile_token).0, 403, "access is off by default");
         state.mobile.lock().unwrap().enabled = true;
         assert_eq!(get(address, "/api/mobile/overview", &state.token).0, 401, "the pairing code must not open the fleet view");
@@ -2644,11 +2700,8 @@ mod tests {
         let state = test_state();
         let now = now_secs();
         assert_eq!(mobile_overview(&state, "", "203.0.113.5", now, true).1, r#"{"error":"lan-only"}"#, "outsiders do not learn whether phone access is on");
-        let token = {
-            let mut access = state.mobile.lock().unwrap();
-            access.enabled = true;
-            format!("Bearer {}", access.token)
-        };
+        state.mobile.lock().unwrap().enabled = true;
+        let token = format!("Bearer {}", add_test_phone(&state, "Pixel", 0));
         assert_eq!(mobile_overview(&state, &token, "192.168.1.20", now, false).0, 200, "plain HTTP stays available on the local network");
         assert_eq!(mobile_overview(&state, &token, "203.0.113.5", now, true), (403, r#"{"error":"lan-only"}"#.to_string()));
         assert_eq!(mobile_overview(&state, "Bearer wrong", "203.0.113.5", now, true).0, 403, "refused before the code is checked");
@@ -2660,6 +2713,56 @@ mod tests {
         assert_eq!(failures, 1, "only the wrong code that reached the check is counted");
         let saved: MobileAccess = serde_json::from_str(r#"{"enabled":true,"token":"0123456789abcdef0123"}"#).unwrap();
         assert!(!saved.allow_remote, "files written by older versions keep remote access off");
+    }
+
+    /// Adds a phone the way `add_phone` does and returns its code.
+    fn add_test_phone(state: &AdminState, name: &str, expires_at: u64) -> String {
+        let code = phones::new_code().unwrap();
+        state.mobile.lock().unwrap().phones.push(phones::Phone { id: name.into(), name: name.into(), token_hash: phones::hash(&code), created_at: 0, created_by: "boss".into(), expires_at, last_used: 0, last_ip: String::new() });
+        code
+    }
+
+    #[test]
+    fn each_phone_has_its_own_revocable_code() {
+        let state = test_state();
+        let now = now_secs();
+        state.mobile.lock().unwrap().enabled = true;
+        let pixel = format!("Bearer {}", add_test_phone(&state, "Pixel", 0));
+        let galaxy = format!("Bearer {}", add_test_phone(&state, "Galaxy", 0));
+        let old = format!("Bearer {}", add_test_phone(&state, "Old", now - 1));
+        assert_eq!(mobile_overview(&state, &pixel, "192.168.1.20", now, false).0, 200);
+        assert_eq!(mobile_overview(&state, &galaxy, "192.168.1.21", now, false).0, 200);
+        assert_eq!(mobile_overview(&state, &old, "192.168.1.22", now, false), (401, r#"{"error":"expired"}"#.to_string()));
+        {
+            let access = state.mobile.lock().unwrap();
+            let pixel = access.phones.iter().find(|phone| phone.name == "Pixel").unwrap();
+            assert_eq!((pixel.last_used, pixel.last_ip.as_str()), (now, "192.168.1.20"));
+        }
+        let connected: Vec<String> = state.data.lock().unwrap().audit.iter().filter(|event| event.event_type == "mobile_connected").map(|event| event.details.clone()).collect();
+        assert_eq!(connected, ["detail.mobileConnectedAs|Pixel", "detail.mobileConnectedAs|Galaxy"]);
+        // Polling again within the session is not logged again.
+        mobile_overview(&state, &pixel, "192.168.1.20", now + 10, false);
+        assert_eq!(state.data.lock().unwrap().audit.iter().filter(|event| event.event_type == "mobile_connected").count(), 2);
+        // Revoking one phone leaves the other working.
+        state.mobile.lock().unwrap().phones.retain(|phone| phone.name != "Pixel");
+        assert_eq!(mobile_overview(&state, &pixel, "192.168.1.20", now, false).0, 401);
+        assert_eq!(mobile_overview(&state, &galaxy, "192.168.1.21", now, false).0, 200);
+    }
+
+    #[test]
+    fn the_shared_code_of_older_consoles_becomes_a_phone_entry() {
+        let dir = std::env::temp_dir().join(format!("veille-phones-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MOBILE_ACCESS_FILE), r#"{"enabled":true,"token":"0123456789abcdef0123","allowRemote":false}"#).unwrap();
+        let access = load_mobile_access(&dir, 42);
+        assert!(access.token.is_empty() && access.enabled);
+        assert_eq!(access.phones.len(), 1);
+        assert_eq!((access.phones[0].name.as_str(), access.phones[0].created_at), (phones::SHARED_CODE_NAME, 42));
+        assert_eq!(phones::find_index(&access.phones, "Bearer 0123456789abcdef0123"), Some(0), "phones paired before keep working");
+        let saved = fs::read_to_string(dir.join(MOBILE_ACCESS_FILE)).unwrap();
+        assert!(!saved.contains("0123456789abcdef0123"), "the code itself is no longer stored");
+        assert_eq!(load_mobile_access(&dir, 99).phones.len(), 1, "migrated once");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Accepts exactly one certificate, by SHA-256 fingerprint: what the phone app does.
@@ -2702,11 +2805,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let handler_state = state.clone();
         thread::spawn(move || mobile_tls::serve(listener, config, 4, MAX_REPORT_BYTES as usize, move |request| handle_tls_request(&handler_state, request)));
-        let token = {
-            let mut access = state.mobile.lock().unwrap();
-            access.enabled = true;
-            access.token.clone()
-        };
+        state.mobile.lock().unwrap().enabled = true;
+        let token = add_test_phone(&state, "Pixel", 0);
         let overview = format!("GET /api/mobile/overview HTTP/1.1\r\nHost: veille-parc\r\nAuthorization: Bearer {token}\r\n\r\n");
         let response = https_get(address, &identity.fingerprint, &overview).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");

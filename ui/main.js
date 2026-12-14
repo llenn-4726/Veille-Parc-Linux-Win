@@ -10,6 +10,7 @@ import { setupKpi } from './kpi.js';
 import { setupUsers } from './users.js';
 import { setupAudit } from './audit.js';
 import { setupBackup } from './backup.js';
+import { setupPhones } from './phones.js';
 import { setupExport, csvDate } from './csv-export.js';
 import { setupChannels } from './channels.js';
 import { t, setLanguage, getLanguage, languages, locale, translateMessage, translateDetail, applyTranslations } from './i18n.js';
@@ -347,15 +348,14 @@ async function toggleHttpsReports(event) {
 let mobileAccess = null;
 function renderMobileAccess() {
   if (!mobileAccess) return;
-  const { enabled, token, port } = mobileAccess;
+  const { enabled, port } = mobileAccess;
   $('#mobileState').textContent = enabled ? t('mobile.on') : t('mobile.off');
   $('#mobileState').classList.toggle('event-muted', !enabled);
   $('#mobileDetails').hidden = !enabled;
-  $('#mobileRegenerate').hidden = !enabled;
   $('#mobileToggle').textContent = enabled ? t('mobile.disable') : t('mobile.enable');
   $('#mobileToggle').className = enabled ? 'secondary-button' : 'primary-button';
-  $('#mobileToken').textContent = token;
   const addresses = (localMetrics?.network.interfaces || []).filter((entry) => entry.ip.includes('.'));
+  phonesUi.render(mobileAccess, [...new Set(addresses.map((entry) => entry.ip))]);
   const chips = (format) => (addresses.length ? addresses.map((entry) => `<span class="address-chip">${escapeHtml(format(entry.ip))}</span>`).join('') : `<span class="address-chip">${t('pairing.noIpv4')}</span>`);
   $('#mobileAddress').innerHTML = chips((ip) => `${ip}:${port}`);
   // HTTPS endpoint: shown only once it is listening. The fingerprint is split in two lines of 16 bytes.
@@ -382,11 +382,6 @@ async function setMobileRemote(event) {
   if (allowed && !window.confirm(t('mobile.remoteConfirm'))) { event.target.checked = false; return; }
   try { await call('set_mobile_remote', { allowed }); $('#mobileStatus').textContent = allowed ? t('mobile.remoteEnabled') : t('mobile.remoteDisabled'); await loadMobileAccess(); }
   catch (error) { event.target.checked = !allowed; $('#mobileStatus').textContent = errorText(error); }
-}
-async function regenerateMobileToken() {
-  if (!window.confirm(t('mobile.regenerateConfirm'))) return;
-  try { mobileAccess.token = await call('regenerate_mobile_token'); renderMobileAccess(); $('#mobileStatus').textContent = t('mobile.regenerated'); }
-  catch (error) { $('#mobileStatus').textContent = errorText(error); }
 }
 async function forgetClient(deviceId) {
   if (!window.confirm(t('device.forgetConfirm'))) return;
@@ -426,6 +421,7 @@ const twoFactor = setupTwoFactor({ call, $, escapeHtml, getAuth: () => auth, ref
 const usersUi = setupUsers({ call, $, escapeHtml, toast, getAuth: () => auth });
 const auditUi = setupAudit({ call, $, escapeHtml, exporter, toast });
 setupBackup({ call, $ });
+const phonesUi = setupPhones({ call, $, escapeHtml, reload: () => loadMobileAccess() });
 let notificationSettings = null;
 const channelsUi = setupChannels({
   call,
@@ -560,15 +556,10 @@ $('#copyToken').addEventListener('click', async () => {
   catch { $('#copyToken').textContent = t('pairing.selectCode'); }
 });
 $('#mobileToggle').addEventListener('click', toggleMobileAccess);
-$('#mobileRegenerate').addEventListener('click', regenerateMobileToken);
 $('#mobileRemote').addEventListener('change', setMobileRemote);
 $('#copyMobileFingerprint').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(mobileAccess?.fingerprint || ''); $('#copyMobileFingerprint').textContent = t('pairing.copied'); setTimeout(() => ($('#copyMobileFingerprint').textContent = t('mobile.copyFingerprint')), 1500); }
   catch { $('#copyMobileFingerprint').textContent = t('pairing.selectCode'); }
-});
-$('#copyMobileToken').addEventListener('click', async () => {
-  try { await navigator.clipboard.writeText($('#mobileToken').textContent); $('#copyMobileToken').textContent = t('pairing.copied'); setTimeout(() => ($('#copyMobileToken').textContent = t('pairing.copy')), 1500); }
-  catch { $('#copyMobileToken').textContent = t('pairing.selectCode'); }
 });
 $('#authForm').addEventListener('submit', submitAuth);
 $('#lockButton').addEventListener('click', lockConsole);
