@@ -7,6 +7,7 @@ import { setupAgents } from './agents.js';
 import { setupTwoFactor } from './two-factor.js';
 import { setupTickets } from './tickets.js';
 import { setupKpi } from './kpi.js';
+import { setupUsers } from './users.js';
 import { setupExport, csvDate } from './csv-export.js';
 import { setupChannels } from './channels.js';
 import { t, setLanguage, getLanguage, languages, locale, translateMessage, translateDetail, applyTranslations } from './i18n.js';
@@ -19,6 +20,10 @@ let clients = [];
 let incidents = [];
 let auth = { accountExists: false, authenticated: false, username: null, language: 'en', autoLockMinutes: 15 };
 let currentView = 'overview';
+const ROLE_RANK = { viewer: 0, technician: 1, admin: 2 };
+/** Signed in with nothing left to do first (new password, two-factor setup). */
+const ready = () => auth.authenticated && !auth.pending;
+const hasRole = (role) => (ROLE_RANK[auth.role] ?? -1) >= ROLE_RANK[role];
 // CPU/RAM history for the mini chart: this PC is sampled here, clients on the Rust side.
 const HISTORY_SECONDS = 30 * 60;
 const localHistory = [];
@@ -70,7 +75,7 @@ async function changeLanguage(code) {
 function refreshDynamicText() {
   $('#pageTitle').textContent = t(titles[currentView] || titles.overview);
   if (!auth.authenticated) renderAuth();
-  else { inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); kpiUi.render(); }
+  else { applyRole(); usersUi.render(); inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); kpiUi.render(); }
 }
 
 // ---------- Admin account ----------
@@ -84,9 +89,9 @@ function renderAuth(message = '') {
   $('#authRule').hidden = !creating;
   $('#authForgotten').hidden = creating;
   $('#authConfirm').required = creating;
-  // With two-factor authentication, the code is asked with the password.
+  $('#authRule').textContent = t('auth.passwordRule', { count: auth.minPasswordLength || 12 });
+  // Shown once the console answers that this account needs a code (or after a session with one).
   $('#authCodeField').hidden = creating || !auth.twoFactor;
-  $('#authCode').required = !creating && Boolean(auth.twoFactor);
   $('#authPassword').autocomplete = creating ? 'new-password' : 'current-password';
   if (message) $('#authStatus').textContent = message;
 }
@@ -106,13 +111,34 @@ function renderAccount() {
   twoFactor.render();
   appearance.render();
 }
+/** Hides what the role cannot use, and everything but Settings while a first step is required. */
+function applyRole() {
+  document.body.dataset.role = auth.role || 'viewer';
+  document.body.classList.toggle('gated', Boolean(auth.pending));
+  $('#gateNotice').hidden = !auth.pending;
+  $('#tfaSection').hidden = auth.pending === 'auth.mustChangePassword';
+  if (auth.pending) {
+    const key = auth.pending === 'auth.twoFactorRequired' ? 'gate.twoFactor' : 'gate.password';
+    $('#gateTitle').textContent = t(`${key}Title`);
+    $('#gateText').textContent = t(`${key}Text`, { count: auth.minPasswordLength });
+  }
+}
 async function openConsole() {
   auth = await invoke('get_auth_status');
   applyAppearance(auth);
   document.body.classList.remove('locked');
+  applyRole();
   renderAccount();
+  if (auth.pending) { showView('settings'); return; }
   showView(currentView);
-  refreshLocal(); refreshClients(); loadToken(); incidentsUi.refresh(); ticketsUi.load(); agents.load().then(render);
+  refreshLocal(); refreshClients(); loadToken(); incidentsUi.refresh(); ticketsUi.load(); agents.load().then(render); usersUi.load();
+}
+/** After a new password or a two-factor setup: opens the console once nothing else is required. */
+async function refreshAuth() {
+  const wasPending = auth.pending;
+  auth = await invoke('get_auth_status');
+  applyRole();
+  if (wasPending && !auth.pending) await openConsole();
 }
 async function submitAuth(event) {
   event.preventDefault();
@@ -159,6 +185,7 @@ async function changePassword(event) {
     await call('change_password', { currentPassword, newPassword });
     event.target.reset();
     setStatus('#passwordStatus', t('settings.passwordChanged'));
+    await refreshAuth();
   } catch (error) { setStatus('#passwordStatus', errorText(error), true); }
 }
 let toastTimer = null;
@@ -248,7 +275,7 @@ function visibleDevices(devices = allDevices()) {
   return devices.filter((device) => (!query || matches(device)) && inventory.matches(device.id));
 }
 function render() {
-  if (!auth.authenticated) return;
+  if (!ready()) return;
   const latestAgents = agents.evaluate(allDevices());
   const notice = agents.noticeText(latestAgents);
   $('#agentNotice').textContent = notice; $('#agentNotice').hidden = !notice;
@@ -275,16 +302,20 @@ async function refreshHistories() {
   await Promise.all(ids.map(async (id) => { try { histories.set(id, await call('get_device_history', { deviceId: id, minutes: 30 })); } catch { histories.delete(id); } }));
 }
 async function refreshLocal() {
-  if (!auth.authenticated) return;
+  if (!ready()) return;
   try { localMetrics = await call('get_local_metrics'); recordLocalHistory(localMetrics); $('#error').hidden = true; render(); }
   catch (error) { if (auth.authenticated) showError(t('error.readAdmin', { error: errorText(error) })); }
 }
 async function refreshClients() {
-  if (!auth.authenticated) return;
+  if (!ready()) return;
   try { clients = await call('get_clients'); incidents = await call('get_active_incidents'); await inventory.load(); await maintenanceUi.load(); await refreshHistories(); render(); }
   catch (error) { if (auth.authenticated) showError(t('error.readClients', { error: errorText(error) })); }
 }
-async function loadToken() { try { $('#token').textContent = await call('get_pairing_token'); } catch { $('#token').textContent = t('pairing.unavailable'); } loadMobileAccess(); }
+async function loadToken() {
+  if (!hasRole('technician')) return;
+  try { $('#token').textContent = await call('get_pairing_token'); } catch { $('#token').textContent = t('pairing.unavailable'); }
+  if (hasRole('admin')) loadMobileAccess();
+}
 let mobileAccess = null;
 function renderMobileAccess() {
   if (!mobileAccess) return;
@@ -373,7 +404,8 @@ const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory, ticketsFor:
 const exporter = setupExport({ call, toast });
 const agents = setupAgents({ call, escapeHtml });
 const appearance = setupAppearance({ call, $, escapeHtml });
-const twoFactor = setupTwoFactor({ call, $, escapeHtml, getAuth: () => auth, refreshAuth: async () => { auth = await invoke('get_auth_status'); twoFactor.render(); } });
+const twoFactor = setupTwoFactor({ call, $, escapeHtml, getAuth: () => auth, refreshAuth: async () => { await refreshAuth(); twoFactor.render(); } });
+const usersUi = setupUsers({ call, $, escapeHtml, toast, getAuth: () => auth });
 let notificationSettings = null;
 const channelsUi = setupChannels({
   call,
@@ -461,6 +493,10 @@ $('#exportTickets').addEventListener('click', exportTickets);
 
 const titles = { overview: 'nav.overview', kpi: 'kpi.title', devices: 'nav.devices', alerts: 'alerts.title', tickets: 'tickets.title', pairing: 'nav.pairing', audit: 'audit.title', performance: 'nav.performance', notifications: 'nav.notifications', settings: 'nav.settings' };
 function showView(name) {
+  const item = document.querySelector(`.nav-item[data-view="${name}"]`);
+  const allowed = !item || (!item.classList.contains('needs-admin') || hasRole('admin')) && (!item.classList.contains('needs-tech') || hasRole('technician'));
+  if (auth.pending) name = 'settings';
+  else if (!allowed) name = 'overview';
   currentView = titles[name] ? name : 'overview';
   document.querySelectorAll('.view').forEach((view) => view.classList.toggle('active', view.id === `view-${currentView}`));
   document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === currentView));
@@ -472,6 +508,7 @@ function showView(name) {
   if (currentView === 'alerts') incidentsUi.refresh();
   if (currentView === 'tickets') ticketsUi.load();
   if (currentView === 'kpi') kpiUi.refresh();
+  if (currentView === 'settings') usersUi.load();
 }
 function toggleDevice(id) { expanded.has(id) ? expanded.delete(id) : expanded.add(id); render(); refreshHistories().then(render); }
 
@@ -532,7 +569,7 @@ async function start() {
 setInterval(refreshLocal, 4000);
 setInterval(refreshClients, 4000);
 setInterval(() => {
-  if (!auth.authenticated) return;
+  if (!ready()) return;
   if (currentView === 'audit') refreshAudit();
   if (currentView === 'performance') refreshPerformance();
   incidentsUi.refresh();

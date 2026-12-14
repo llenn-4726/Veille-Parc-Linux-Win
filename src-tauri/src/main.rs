@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, System};
+use account::Role;
 use tauri::Manager;
 
 const OFFLINE_AFTER_SECS: u64 = 15;
@@ -300,6 +301,7 @@ struct AdminState {
     clients_dirty: Arc<AtomicBool>,
     prefs: Arc<Mutex<Preferences>>,
     auth: Arc<Mutex<account::AuthState>>,
+    accounts: Arc<Mutex<account::Accounts>>,
     mobile: Arc<Mutex<MobileAccess>>,
     profiles: Arc<Mutex<inventory::Profiles>>,
     history: Arc<Mutex<history::History>>,
@@ -414,23 +416,49 @@ impl AdminState {
     fn lang(&self) -> String { self.prefs.lock().map(|prefs| prefs.language.clone()).unwrap_or_else(|_| "en".into()) }
 }
 
-/// Every console command except sign-in and language selection requires an open admin session.
-/// The session expires after the configured idle time; activity is reported by `touch_session`.
-fn require_auth(state: &AdminState) -> Result<(), String> {
+/// Every console command except sign-in and language selection requires an open session, and
+/// each needs a minimum role. The session expires after the configured idle time (activity is
+/// reported by `touch_session`) and ends at once if the account is disabled or deleted.
+/// Returns the name of the signed-in user.
+fn require_role(state: &AdminState, minimum: Role) -> Result<String, String> {
+    let (username, role) = check_session(state)?;
+    if let Some(step) = pending_step_for(state, &username) { return Err(step.into()); }
+    if role < minimum { return Err("error.forbidden".into()); }
+    Ok(username)
+}
+
+fn require_auth(state: &AdminState) -> Result<(), String> { require_role(state, Role::Viewer).map(|_| ()) }
+
+/// Open session, even if the user must first change the password or set up two-factor
+/// authentication: only for the commands that do exactly that.
+fn check_session(state: &AdminState) -> Result<(String, Role), String> {
     let auto_lock = state.prefs.lock().map(|prefs| prefs.auto_lock_minutes).unwrap_or(15);
-    let mut auth = state.auth.lock().map_err(|_| "auth.required".to_string())?;
     let now = now_secs();
-    let expired = match &auth.session {
+    let mut auth = state.auth.lock().map_err(|_| "auth.required".to_string())?;
+    let (username, expired) = match &auth.session {
         None => return Err("auth.required".into()),
-        Some(session) => auto_lock > 0 && now.saturating_sub(session.last_activity) > auto_lock * 60,
+        Some(session) => (session.username.clone(), auto_lock > 0 && now.saturating_sub(session.last_activity) > auto_lock * 60),
     };
     if expired {
-        let username = auth.session.take().map(|session| session.username).unwrap_or_default();
+        auth.session = None;
         drop(auth);
         if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "admin_auto_locked", "", &username, "", "detail.autoLocked", now); }
         return Err("auth.required".into());
     }
-    Ok(())
+    drop(auth);
+    let role = state.accounts.lock().ok().and_then(|accounts| accounts.find(&username).filter(|user| !user.disabled).map(|user| user.role));
+    match role {
+        Some(role) => Ok((username, role)),
+        None => {
+            if let Ok(mut auth) = state.auth.lock() { auth.session = None; }
+            Err("auth.required".into())
+        }
+    }
+}
+
+fn pending_step_for(state: &AdminState, username: &str) -> Option<&'static str> {
+    let accounts = state.accounts.lock().ok()?;
+    account::pending_step(accounts.find(username)?, &accounts.policy)
 }
 
 fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
@@ -890,7 +918,7 @@ fn get_device_profiles(state: tauri::State<'_, AdminState>) -> Result<inventory:
 
 #[tauri::command]
 fn save_device_profile(state: tauri::State<'_, AdminState>, device_id: String, host_name: String, profile: inventory::DeviceProfile) -> Result<inventory::DeviceProfile, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     if device_id.trim().is_empty() || device_id.len() > 128 { return Err("error.clientGone".into()); }
     let profile = inventory::validate(profile)?;
     {
@@ -932,7 +960,7 @@ fn get_sla(state: tauri::State<'_, AdminState>) -> Result<kpi::SlaTargets, Strin
 /// Sets the targets of a location, or removes them with `target: None`.
 #[tauri::command]
 fn save_sla_target(state: tauri::State<'_, AdminState>, location: String, target: Option<kpi::SlaTarget>) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     let location = location.trim().to_owned();
     if location.chars().count() > 60 || location.chars().any(char::is_control) { return Err("error.inventoryInvalid".into()); }
     if let Some(target) = &target { kpi::validate(target)?; }
@@ -1011,13 +1039,13 @@ fn get_maintenance(state: tauri::State<'_, AdminState>) -> Result<maintenance::W
 /// `minutes` = 0: until the administrator ends it.
 #[tauri::command]
 fn start_maintenance(state: tauri::State<'_, AdminState>, device_id: String, host_name: String, minutes: u64, reason: String) -> Result<maintenance::Window, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     start_maintenance_for(&state, &device_id, &host_name, minutes, &reason, now_secs())
 }
 
 #[tauri::command]
 fn end_maintenance(state: tauri::State<'_, AdminState>, device_id: String) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     end_maintenance_for(&state, &device_id, now_secs())
 }
 
@@ -1055,13 +1083,13 @@ fn get_tickets(state: tauri::State<'_, AdminState>) -> Result<Vec<tickets::Ticke
 
 #[tauri::command]
 fn create_ticket(state: tauri::State<'_, AdminState>, device_id: String, host_name: String, problem: String, action: String, incident_key: Option<String>) -> Result<tickets::Ticket, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     create_ticket_for(&state, &device_id, &host_name, &problem, &action, incident_key.as_deref().unwrap_or(""), now_secs())
 }
 
 #[tauri::command]
 fn update_ticket(state: tauri::State<'_, AdminState>, id: u64, problem: String, action: String) -> Result<tickets::Ticket, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     let mut list = state.tickets.lock().map_err(|_| "error.settingsSave".to_string())?;
     let ticket = list.update(id, &problem, &action, now_secs())?;
     save_tickets(&state, &list)?;
@@ -1070,7 +1098,7 @@ fn update_ticket(state: tauri::State<'_, AdminState>, id: u64, problem: String, 
 
 #[tauri::command]
 fn close_ticket(state: tauri::State<'_, AdminState>, id: u64, action: String) -> Result<tickets::Ticket, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     let ticket = {
         let mut list = state.tickets.lock().map_err(|_| "error.settingsSave".to_string())?;
         let ticket = list.close(id, &action, &admin_name(&state), now_secs())?;
@@ -1083,7 +1111,7 @@ fn close_ticket(state: tauri::State<'_, AdminState>, id: u64, action: String) ->
 
 #[tauri::command]
 fn reopen_ticket(state: tauri::State<'_, AdminState>, id: u64) -> Result<tickets::Ticket, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     let ticket = {
         let mut list = state.tickets.lock().map_err(|_| "error.settingsSave".to_string())?;
         let ticket = list.reopen(id, now_secs())?;
@@ -1153,7 +1181,7 @@ fn get_agent_baseline(state: tauri::State<'_, AdminState>) -> Result<HashMap<Str
 
 #[tauri::command]
 fn get_mobile_access(state: tauri::State<'_, AdminState>) -> Result<MobileAccessInfo, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     let access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
     let fingerprint = state.mobile_tls.lock().ok().and_then(|tls| tls.clone());
     Ok(MobileAccessInfo {
@@ -1165,7 +1193,7 @@ fn get_mobile_access(state: tauri::State<'_, AdminState>) -> Result<MobileAccess
 /// Lets phones outside the local network use the HTTPS endpoint. Off by default.
 #[tauri::command]
 fn set_mobile_remote(state: tauri::State<'_, AdminState>, allowed: bool) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     {
         let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
         if access.allow_remote == allowed { return Ok(()); }
@@ -1179,7 +1207,7 @@ fn set_mobile_remote(state: tauri::State<'_, AdminState>, allowed: bool) -> Resu
 
 #[tauri::command]
 fn set_mobile_access(state: tauri::State<'_, AdminState>, enabled: bool) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     {
         let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
         if access.enabled == enabled { return Ok(()); }
@@ -1193,7 +1221,7 @@ fn set_mobile_access(state: tauri::State<'_, AdminState>, enabled: bool) -> Resu
 
 #[tauri::command]
 fn regenerate_mobile_token(state: tauri::State<'_, AdminState>) -> Result<String, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     let token = {
         let mut access = state.mobile.lock().map_err(|_| "error.settingsSave".to_string())?;
         access.token = new_mobile_token();
@@ -1236,7 +1264,7 @@ fn get_device_history(state: tauri::State<'_, AdminState>, device_id: String, mi
 
 #[tauri::command]
 fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     let removed = state.clients.lock().map_err(|_| "error.clientGone".to_string())?.remove(&device_id);
     let Some(client) = removed else { return Err("error.clientGone".into()); };
     state.clients_dirty.store(true, Ordering::SeqCst);
@@ -1256,7 +1284,7 @@ fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Resu
 
 #[tauri::command]
 fn get_pairing_token(state: tauri::State<'_, AdminState>) -> Result<String, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Technician)?;
     Ok(state.token.clone())
 }
 
@@ -1266,41 +1294,68 @@ fn get_pairing_token(state: tauri::State<'_, AdminState>) -> Result<String, Stri
 #[serde(rename_all = "camelCase")]
 struct AuthStatus {
     account_exists: bool, authenticated: bool, username: Option<String>, language: String, auto_lock_minutes: u64, lockout_seconds: u64,
-    /// The sign-in screen then asks for the code straight away.
+    /// The signed-in user has two-factor authentication.
     two_factor: bool,
-    /// Unused recovery codes; only given to a signed-in administrator.
+    /// Unused recovery codes; only given to a signed-in user.
     recovery_codes_left: usize,
     theme: String,
     accent: String,
+    /// "viewer", "technician" or "admin" once signed in.
+    role: Option<String>,
+    /// What the user must do before anything else: "auth.mustChangePassword" or "auth.twoFactorRequired".
+    pending: Option<String>,
+    min_password_length: usize,
+    require_two_factor: bool,
 }
 
 fn audit(state: &AdminState, event_type: &str, username: &str, details: &str) {
     if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, event_type, "", username, "", details, now_secs()); }
 }
 
+/// Saves the accounts after a change; nothing is kept in memory if the file cannot be written.
+fn with_accounts<T>(state: &AdminState, change: impl FnOnce(&mut account::Accounts) -> Result<T, String>) -> Result<T, String> {
+    let mut accounts = state.accounts.lock().map_err(|_| "error.accountSave".to_string())?;
+    let mut copy = accounts.clone();
+    let result = change(&mut copy)?;
+    copy.save(&state.config_dir, write_private)?;
+    *accounts = copy;
+    Ok(result)
+}
+
 /// Available before sign-in: tells the interface which screen to show and in which language.
 #[tauri::command]
 fn get_auth_status(state: tauri::State<'_, AdminState>) -> AuthStatus {
-    let authenticated = require_auth(&state).is_ok();
+    let session = check_session(&state).ok();
     let prefs = state.prefs.lock().map(|prefs| prefs.clone()).unwrap_or_default();
-    let auth = state.auth.lock();
-    let username = if authenticated { auth.as_ref().ok().and_then(|auth| auth.session.as_ref().map(|session| session.username.clone())) } else { None };
-    let lockout_seconds = auth.map(|auth| auth.lockout_remaining(now_secs())).unwrap_or(0);
-    let record = account::load_account(&state.config_dir);
-    let two_factor = record.as_ref().is_some_and(|record| record.totp.is_some());
-    let recovery_codes_left = if authenticated { record.as_ref().and_then(|record| record.totp.as_ref()).map(|totp| totp.recovery_hashes.len()).unwrap_or(0) } else { 0 };
-    AuthStatus { account_exists: record.is_some(), authenticated, username, language: prefs.language, auto_lock_minutes: prefs.auto_lock_minutes, lockout_seconds, two_factor, recovery_codes_left, theme: prefs.theme, accent: prefs.accent }
+    let lockout_seconds = state.auth.lock().map(|auth| auth.lockout_remaining(now_secs())).unwrap_or(0);
+    let accounts = state.accounts.lock().map(|accounts| accounts.clone()).unwrap_or_default();
+    let user = session.as_ref().and_then(|(username, _)| accounts.find(username));
+    let totp = user.and_then(|user| user.totp.as_ref());
+    AuthStatus {
+        account_exists: !accounts.users.is_empty(), authenticated: user.is_some(), username: user.map(|user| user.username.clone()),
+        language: prefs.language, auto_lock_minutes: prefs.auto_lock_minutes, lockout_seconds,
+        two_factor: totp.is_some(), recovery_codes_left: totp.map(|totp| totp.recovery_hashes.len()).unwrap_or(0),
+        theme: prefs.theme, accent: prefs.accent,
+        role: user.map(|user| user.role.name().to_owned()),
+        pending: user.and_then(|user| account::pending_step(user, &accounts.policy)).map(str::to_owned),
+        min_password_length: accounts.policy.min_password_length, require_two_factor: accounts.policy.require_two_factor,
+    }
 }
 
+/// First start: the first account is an administrator.
 #[tauri::command]
 async fn create_admin_account(state: tauri::State<'_, AdminState>, username: String, password: String) -> Result<(), String> {
     let username = username.trim().to_owned();
     account::validate_username(&username)?;
-    account::validate_password(&password)?;
-    if account::load_account(&state.config_dir).is_some() { return Err("error.accountExists".into()); }
+    let policy = state.accounts.lock().map(|accounts| accounts.policy.clone()).unwrap_or_default();
+    account::validate_password(&password, &policy, &username)?;
+    if state.accounts.lock().map(|accounts| !accounts.users.is_empty()).unwrap_or(true) { return Err("error.accountExists".into()); }
     let hash = tauri::async_runtime::spawn_blocking(move || account::hash_password(&password)).await.map_err(|_| "error.accountSave".to_string())??;
-    let record = account::AdminAccount { username: username.clone(), password_hash: hash, created_at: now_secs(), totp: None };
-    account::save_account(&state.config_dir, &record, write_private)?;
+    with_accounts(&state, |accounts| {
+        if !accounts.users.is_empty() { return Err("error.accountExists".into()); }
+        accounts.users.push(account::UserAccount::new(&username, hash, Role::Admin, now_secs()));
+        Ok(())
+    })?;
     state.auth.lock().map_err(|_| "error.accountSave".to_string())?.record_success(&username, now_secs());
     audit(&state, "admin_account_created", &username, "detail.accountCreated");
     Ok(())
@@ -1311,76 +1366,105 @@ async fn login(state: tauri::State<'_, AdminState>, username: String, password: 
     let now = now_secs();
     let remaining = state.auth.lock().map(|auth| auth.lockout_remaining(now)).unwrap_or(0);
     if remaining > 0 { return Err(format!("error.lockedOut|{remaining}")); }
-    let Some(mut record) = account::load_account(&state.config_dir) else { return Err("error.noAccount".into()); };
-    let code = code.unwrap_or_default();
-    // Asked before checking the password, so the answer says nothing about the password.
-    if record.totp.is_some() && code.trim().is_empty() { return Err("error.totpRequired".into()); }
-    let username = username.trim().to_owned();
-    let hash = record.password_hash.clone();
-    // The password is always checked, even for a wrong username, so timing reveals nothing.
-    let password_ok = tauri::async_runtime::spawn_blocking(move || account::verify_password(&password, &hash)).await.unwrap_or(false);
-    let mut ok = password_ok && username == record.username;
-    let mut recovery_used = false;
-    if ok {
-        if let Some(config) = record.totp.as_mut() {
-            match totp::check(config, &code, now_secs()) {
-                Some(recovery) => { recovery_used = recovery; account::save_account(&state.config_dir, &record, write_private)?; }
-                None => ok = false,
-            }
-        }
+    let username = username.trim().chars().take(32).collect::<String>();
+    let user = state.accounts.lock().ok().and_then(|accounts| accounts.find(&username).cloned());
+    if state.accounts.lock().is_ok_and(|accounts| accounts.users.is_empty()) { return Err("error.noAccount".into()); }
+    if let Some(locked) = user.as_ref().map(|user| user.locked_for(now)).filter(|locked| *locked > 0) {
+        audit(&state, "admin_login_failed", &username, "detail.accountLockedTry");
+        return Err(format!("error.accountLocked|{}", locked.div_ceil(60)));
     }
-    let mut auth = state.auth.lock().map_err(|_| "error.loginFailed".to_string())?;
-    if ok {
-        auth.record_success(&record.username, now_secs());
-        drop(auth);
-        audit(&state, "admin_login", &record.username, "detail.adminLogin");
-        if recovery_used {
-            let left = record.totp.as_ref().map(|config| config.recovery_hashes.len()).unwrap_or(0);
-            audit(&state, "admin_recovery_code_used", &record.username, &format!("detail.recoveryLeft|{left}"));
+    // The password is always checked, even for an unknown name, so timing reveals nothing.
+    let hash = user.as_ref().map(|user| user.password_hash.clone()).unwrap_or_else(|| account::dummy_hash().to_owned());
+    let password_ok = tauri::async_runtime::spawn_blocking(move || account::verify_password(&password, &hash)).await.unwrap_or(false);
+    let code = code.unwrap_or_default();
+    let mut outcome: Result<bool, &str> = Err("error.invalidCredentials");
+    if let Some(user) = user.as_ref().filter(|_| password_ok) {
+        if user.disabled { outcome = Err("error.accountDisabled"); }
+        else if user.totp.is_none() { outcome = Ok(false); }
+        // Asked once the password is right; a missing code is not a failed attempt.
+        else if code.trim().is_empty() { return Err("error.totpRequired".into()); }
+        else { outcome = Err("error.invalidCredentialsCode"); }
+    }
+    let name = user.as_ref().map(|user| user.username.clone()).unwrap_or(username);
+    let checked = with_accounts(&state, |accounts| {
+        let Some(record) = accounts.find_mut(&name) else { return Ok((outcome, false)); };
+        if outcome == Err("error.invalidCredentialsCode") {
+            if let Some(recovery) = record.totp.as_mut().and_then(|config| totp::check(config, &code, now_secs())) { outcome = Ok(recovery); }
         }
-        Ok(())
-    } else {
-        auth.record_failure(now_secs());
-        let remaining = auth.lockout_remaining(now_secs());
-        drop(auth);
-        audit(&state, "admin_login_failed", &username.chars().take(32).collect::<String>(), "detail.adminLoginFailed");
-        let wrong = if record.totp.is_some() { "error.invalidCredentialsCode" } else { "error.invalidCredentials" };
-        Err(if remaining > 0 { format!("error.lockedOut|{remaining}") } else { wrong.into() })
+        let was_locked = record.locked_for(now) > 0;
+        match outcome { Ok(_) => record.record_login(now), Err(_) => record.record_failure(now) }
+        Ok((outcome, !was_locked && record.locked_for(now) > 0))
+    });
+    let (outcome, just_locked) = checked.unwrap_or((outcome, false));
+    let mut auth = state.auth.lock().map_err(|_| "error.loginFailed".to_string())?;
+    match outcome {
+        Ok(recovery_used) => {
+            auth.record_success(&name, now_secs());
+            drop(auth);
+            audit(&state, "admin_login", &name, "detail.adminLogin");
+            if recovery_used {
+                let left = state.accounts.lock().ok().and_then(|accounts| accounts.find(&name).and_then(|user| user.totp.as_ref().map(|totp| totp.recovery_hashes.len()))).unwrap_or(0);
+                audit(&state, "admin_recovery_code_used", &name, &format!("detail.recoveryLeft|{left}"));
+            }
+            Ok(())
+        }
+        Err(error) => {
+            auth.record_failure(now_secs());
+            let remaining = auth.lockout_remaining(now_secs());
+            drop(auth);
+            audit(&state, "admin_login_failed", &name, "detail.adminLoginFailed");
+            if just_locked { audit(&state, "account_locked", &name, "detail.accountLocked"); }
+            Err(if remaining > 0 { format!("error.lockedOut|{remaining}") } else { error.into() })
+        }
     }
 }
 
 #[tauri::command]
 fn logout(state: tauri::State<'_, AdminState>) {
-    let session = state.auth.lock().ok().and_then(|mut auth| auth.session.take());
+    let session = state.auth.lock().ok().and_then(|mut auth| { auth.pending_totp = None; auth.session.take() });
     if let Some(session) = session { audit(&state, "admin_logout", &session.username, "detail.adminLogout"); }
 }
 
 /// Called by the interface on keyboard/mouse activity (throttled) to postpone auto-lock.
 #[tauri::command]
 fn touch_session(state: tauri::State<'_, AdminState>) -> Result<(), String> {
-    require_auth(&state)?;
+    check_session(&state)?;
     if let Ok(mut auth) = state.auth.lock() { if let Some(session) = auth.session.as_mut() { session.last_activity = now_secs(); } }
     Ok(())
 }
 
+fn current_user(state: &AdminState, username: &str) -> Result<account::UserAccount, String> {
+    state.accounts.lock().ok().and_then(|accounts| accounts.find(username).cloned()).ok_or_else(|| "error.noAccount".to_string())
+}
+
+/// Also allowed while a new password is required: that is how the user gets past it.
 #[tauri::command]
 async fn change_password(state: tauri::State<'_, AdminState>, current_password: String, new_password: String) -> Result<(), String> {
-    require_auth(&state)?;
-    account::validate_password(&new_password)?;
-    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
-    let hash = record.password_hash.clone();
+    let (username, _) = check_session(&state)?;
+    let policy = state.accounts.lock().map(|accounts| accounts.policy.clone()).unwrap_or_default();
+    account::validate_password(&new_password, &policy, &username)?;
+    let hash = current_user(&state, &username)?.password_hash;
     let result = tauri::async_runtime::spawn_blocking(move || {
         if !account::verify_password(&current_password, &hash) { return Err("error.wrongPassword".to_string()); }
+        if account::verify_password(&new_password, &hash) { return Err("error.passwordReused".to_string()); }
         account::hash_password(&new_password)
     }).await.map_err(|_| "error.accountSave".to_string())?;
     match result {
         Ok(new_hash) => {
-            record.password_hash = new_hash;
-            account::save_account(&state.config_dir, &record, write_private)?;
-            audit(&state, "admin_password_changed", &record.username, "detail.passwordChanged");
+            with_accounts(&state, |accounts| {
+                let user = accounts.find_mut(&username).ok_or_else(|| "error.noAccount".to_string())?;
+                user.password_hash = new_hash;
+                user.must_change_password = false;
+                user.password_changed_at = now_secs();
+                Ok(())
+            })?;
+            audit(&state, "admin_password_changed", &username, "detail.passwordChanged");
             Ok(())
         }
-        Err(error) => { audit(&state, "admin_login_failed", &record.username, "detail.passwordChangeRejected"); Err(error) }
+        Err(error) => {
+            if error == "error.wrongPassword" { audit(&state, "admin_login_failed", &username, "detail.passwordChangeRejected"); }
+            Err(error)
+        }
     }
 }
 
@@ -1391,66 +1475,232 @@ async fn change_password(state: tauri::State<'_, AdminState>, current_password: 
 struct TotpSetup { secret: String, uri: String, qr_svg: String }
 
 /// Starts the setup: a new secret, shown as a QR code until a first code confirms it.
+/// Allowed while two-factor authentication is required but not set up yet.
 #[tauri::command]
 fn begin_totp_setup(state: tauri::State<'_, AdminState>) -> Result<TotpSetup, String> {
-    require_auth(&state)?;
-    let record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
-    if record.totp.is_some() { return Err("error.totpAlreadyOn".into()); }
+    let (username, _) = check_session(&state)?;
+    if pending_step_for(&state, &username) == Some("auth.mustChangePassword") { return Err("auth.mustChangePassword".into()); }
+    let user = current_user(&state, &username)?;
+    if user.totp.is_some() { return Err("error.totpAlreadyOn".into()); }
     let secret = totp::new_secret()?;
-    let uri = totp::uri(&secret, &record.username);
+    let uri = totp::uri(&secret, &user.username);
     let qr_svg = totp::qr_svg(&uri)?;
     state.auth.lock().map_err(|_| "error.totpSetup".to_string())?.pending_totp = Some(secret.clone());
     Ok(TotpSetup { secret, uri, qr_svg })
 }
 
 /// Turns 2FA on once the app shows a valid code. Returns the recovery codes, shown only once.
-fn confirm_totp_for(state: &AdminState, code: &str, now: u64) -> Result<Vec<String>, String> {
+fn confirm_totp_for(state: &AdminState, username: &str, code: &str, now: u64) -> Result<Vec<String>, String> {
     let secret = state.auth.lock().ok().and_then(|auth| auth.pending_totp.clone()).ok_or_else(|| "error.totpSetup".to_string())?;
     let step = totp::verify(&secret, code, now, 0).ok_or_else(|| "error.totpInvalid".to_string())?;
-    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
     let (codes, hashes) = totp::new_recovery_codes()?;
-    record.totp = Some(totp::TotpConfig { secret, enabled_at: now, last_step: step, recovery_hashes: hashes });
-    account::save_account(&state.config_dir, &record, write_private)?;
+    with_accounts(state, |accounts| {
+        let user = accounts.find_mut(username).ok_or_else(|| "error.noAccount".to_string())?;
+        user.totp = Some(totp::TotpConfig { secret, enabled_at: now, last_step: step, recovery_hashes: hashes });
+        Ok(())
+    })?;
     if let Ok(mut auth) = state.auth.lock() { auth.pending_totp = None; }
-    audit(state, "admin_2fa_enabled", &record.username, "detail.twoFactorEnabled");
+    audit(state, "admin_2fa_enabled", username, "detail.twoFactorEnabled");
     Ok(codes)
 }
 
 #[tauri::command]
 fn confirm_totp_setup(state: tauri::State<'_, AdminState>, code: String) -> Result<Vec<String>, String> {
-    require_auth(&state)?;
-    confirm_totp_for(&state, &code, now_secs())
+    let (username, _) = check_session(&state)?;
+    if pending_step_for(&state, &username) == Some("auth.mustChangePassword") { return Err("auth.mustChangePassword".into()); }
+    confirm_totp_for(&state, &username, &code, now_secs())
 }
 
-/// Turns 2FA off: needs the password and a code (or a recovery code).
+/// Turns 2FA off: needs the password and a code (or a recovery code). Refused when the
+/// security policy makes it mandatory.
 #[tauri::command]
 async fn disable_totp(state: tauri::State<'_, AdminState>, password: String, code: String) -> Result<(), String> {
-    require_auth(&state)?;
-    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
-    let hash = record.password_hash.clone();
+    let username = require_role(&state, Role::Viewer)?;
+    if state.accounts.lock().is_ok_and(|accounts| accounts.policy.require_two_factor) { return Err("error.twoFactorMandatory".into()); }
+    let hash = current_user(&state, &username)?.password_hash;
     let password_ok = tauri::async_runtime::spawn_blocking(move || account::verify_password(&password, &hash)).await.unwrap_or(false);
-    if !password_ok { audit(&state, "admin_login_failed", &record.username, "detail.twoFactorChangeRejected"); return Err("error.wrongPassword".into()); }
-    let config = record.totp.as_mut().ok_or_else(|| "error.totpOff".to_string())?;
-    if totp::check(config, &code, now_secs()).is_none() { audit(&state, "admin_login_failed", &record.username, "detail.twoFactorChangeRejected"); return Err("error.totpInvalid".into()); }
-    record.totp = None;
-    account::save_account(&state.config_dir, &record, write_private)?;
-    audit(&state, "admin_2fa_disabled", &record.username, "detail.twoFactorDisabled");
-    Ok(())
+    if !password_ok { audit(&state, "admin_login_failed", &username, "detail.twoFactorChangeRejected"); return Err("error.wrongPassword".into()); }
+    let result = with_accounts(&state, |accounts| {
+        let user = accounts.find_mut(&username).ok_or_else(|| "error.noAccount".to_string())?;
+        let config = user.totp.as_mut().ok_or_else(|| "error.totpOff".to_string())?;
+        if totp::check(config, &code, now_secs()).is_none() { return Err("error.totpInvalid".to_string()); }
+        user.totp = None;
+        Ok(())
+    });
+    match result {
+        Ok(()) => { audit(&state, "admin_2fa_disabled", &username, "detail.twoFactorDisabled"); Ok(()) }
+        Err(error) => {
+            if error == "error.totpInvalid" { audit(&state, "admin_login_failed", &username, "detail.twoFactorChangeRejected"); }
+            Err(error)
+        }
+    }
 }
 
 /// Replaces the recovery codes (the old ones stop working). Needs a current code.
 #[tauri::command]
 fn regenerate_recovery_codes(state: tauri::State<'_, AdminState>, code: String) -> Result<Vec<String>, String> {
-    require_auth(&state)?;
-    let mut record = account::load_account(&state.config_dir).ok_or_else(|| "error.noAccount".to_string())?;
-    let config = record.totp.as_mut().ok_or_else(|| "error.totpOff".to_string())?;
-    let step = totp::verify(&config.secret, &code, now_secs(), config.last_step).ok_or_else(|| "error.totpInvalid".to_string())?;
+    let username = require_role(&state, Role::Viewer)?;
     let (codes, hashes) = totp::new_recovery_codes()?;
-    config.last_step = step;
-    config.recovery_hashes = hashes;
-    account::save_account(&state.config_dir, &record, write_private)?;
-    audit(&state, "admin_recovery_codes_renewed", &record.username, "detail.recoveryRenewed");
+    with_accounts(&state, |accounts| {
+        let user = accounts.find_mut(&username).ok_or_else(|| "error.noAccount".to_string())?;
+        let config = user.totp.as_mut().ok_or_else(|| "error.totpOff".to_string())?;
+        let step = totp::verify(&config.secret, &code, now_secs(), config.last_step).ok_or_else(|| "error.totpInvalid".to_string())?;
+        config.last_step = step;
+        config.recovery_hashes = hashes;
+        Ok(())
+    })?;
+    audit(&state, "admin_recovery_codes_renewed", &username, "detail.recoveryRenewed");
     Ok(codes)
+}
+
+// ---------- Accounts managed by administrators ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserInfo {
+    username: String, role: Role, created_at: u64, last_login: u64, password_changed_at: u64,
+    disabled: bool, must_change_password: bool, two_factor: bool, locked_minutes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsersOverview { users: Vec<UserInfo>, policy: account::SecurityPolicy }
+
+#[tauri::command]
+fn list_users(state: tauri::State<'_, AdminState>) -> Result<UsersOverview, String> {
+    require_role(&state, Role::Admin)?;
+    let accounts = state.accounts.lock().map_err(|_| "error.accountSave".to_string())?;
+    let now = now_secs();
+    let mut users: Vec<UserInfo> = accounts.users.iter().map(|user| UserInfo {
+        username: user.username.clone(), role: user.role, created_at: user.created_at, last_login: user.last_login,
+        password_changed_at: user.password_changed_at, disabled: user.disabled, must_change_password: user.must_change_password,
+        two_factor: user.totp.is_some(), locked_minutes: user.locked_for(now).div_ceil(60),
+    }).collect();
+    users.sort_by_key(|user| user.username.to_lowercase());
+    Ok(UsersOverview { users, policy: accounts.policy.clone() })
+}
+
+/// Hashes a password chosen by an administrator after checking it against the policy.
+async fn temporary_hash(state: &AdminState, username: &str, password: String) -> Result<String, String> {
+    let policy = state.accounts.lock().map(|accounts| accounts.policy.clone()).unwrap_or_default();
+    account::validate_password(&password, &policy, username)?;
+    tauri::async_runtime::spawn_blocking(move || account::hash_password(&password)).await.map_err(|_| "error.accountSave".to_string())?
+}
+
+/// The new user signs in with a temporary password and must replace it.
+#[tauri::command]
+async fn create_user(state: tauri::State<'_, AdminState>, username: String, role: String, password: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    let username = username.trim().to_owned();
+    account::validate_username(&username)?;
+    let role = Role::parse(&role)?;
+    let hash = temporary_hash(&state, &username, password).await?;
+    with_accounts(&state, |accounts| {
+        if accounts.find(&username).is_some() { return Err("error.userExists".into()); }
+        if accounts.users.len() >= account::MAX_USERS { return Err(format!("error.tooManyUsers|{}", account::MAX_USERS)); }
+        let mut user = account::UserAccount::new(&username, hash, role, now_secs());
+        user.must_change_password = true;
+        accounts.users.push(user);
+        Ok(())
+    })?;
+    audit(&state, "user_created", &admin, &format!("detail.userCreated|{username} · {}", role.name()));
+    Ok(())
+}
+
+/// Applies a change to another account. Refuses changes that would leave no active administrator.
+fn change_user(state: &AdminState, username: &str, change: impl FnOnce(&mut account::UserAccount) -> Result<(), String>) -> Result<(), String> {
+    with_accounts(state, |accounts| {
+        let user = accounts.find_mut(username).ok_or_else(|| "error.userUnknown".to_string())?;
+        change(user)?;
+        if accounts.active_admins() == 0 { return Err("error.lastAdmin".into()); }
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn set_user_role(state: tauri::State<'_, AdminState>, username: String, role: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    let role = Role::parse(&role)?;
+    change_user(&state, &username, |user| { user.role = role; Ok(()) })?;
+    audit(&state, "user_role_changed", &admin, &format!("detail.userRole|{username} · {}", role.name()));
+    Ok(())
+}
+
+#[tauri::command]
+fn set_user_disabled(state: tauri::State<'_, AdminState>, username: String, disabled: bool) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if disabled && username.eq_ignore_ascii_case(&admin) { return Err("error.notYourself".into()); }
+    change_user(&state, &username, |user| { user.disabled = disabled; Ok(()) })?;
+    audit(&state, if disabled { "user_disabled" } else { "user_enabled" }, &admin, &format!("detail.user|{username}"));
+    Ok(())
+}
+
+/// Sets a temporary password, which the user must replace, and lifts a lock.
+#[tauri::command]
+async fn reset_user_password(state: tauri::State<'_, AdminState>, username: String, password: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if username.eq_ignore_ascii_case(&admin) { return Err("error.notYourself".into()); }
+    let hash = temporary_hash(&state, &username, password).await?;
+    change_user(&state, &username, |user| {
+        user.password_hash = hash;
+        user.must_change_password = true;
+        user.password_changed_at = now_secs();
+        user.failed_attempts = 0;
+        user.locked_until = 0;
+        Ok(())
+    })?;
+    audit(&state, "user_password_reset", &admin, &format!("detail.user|{username}"));
+    Ok(())
+}
+
+#[tauri::command]
+fn unlock_user(state: tauri::State<'_, AdminState>, username: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    change_user(&state, &username, |user| { user.failed_attempts = 0; user.locked_until = 0; Ok(()) })?;
+    audit(&state, "user_unlocked", &admin, &format!("detail.user|{username}"));
+    Ok(())
+}
+
+/// For a lost phone: the user signs in with the password and links an app again.
+#[tauri::command]
+fn reset_user_2fa(state: tauri::State<'_, AdminState>, username: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if username.eq_ignore_ascii_case(&admin) { return Err("error.notYourself".into()); }
+    change_user(&state, &username, |user| { user.totp = None; Ok(()) })?;
+    audit(&state, "user_2fa_reset", &admin, &format!("detail.user|{username}"));
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_user(state: tauri::State<'_, AdminState>, username: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if username.eq_ignore_ascii_case(&admin) { return Err("error.notYourself".into()); }
+    with_accounts(&state, |accounts| {
+        let before = accounts.users.len();
+        accounts.users.retain(|user| !user.username.eq_ignore_ascii_case(&username));
+        if accounts.users.len() == before { return Err("error.userUnknown".into()); }
+        if accounts.active_admins() == 0 { return Err("error.lastAdmin".into()); }
+        Ok(())
+    })?;
+    audit(&state, "user_deleted", &admin, &format!("detail.user|{username}"));
+    Ok(())
+}
+
+/// Minimum password length (applies to new passwords) and mandatory two-factor authentication
+/// (users without it must link an app at their next command). The administrator turning it on
+/// must already use it, so the console can never lock everyone out.
+#[tauri::command]
+fn set_security_policy(state: tauri::State<'_, AdminState>, min_password_length: usize, require_two_factor: bool) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if !(10..=64).contains(&min_password_length) { return Err("error.passwordLengthRange".into()); }
+    with_accounts(&state, |accounts| {
+        if require_two_factor && accounts.find(&admin).is_some_and(|user| user.totp.is_none()) { return Err("error.enableOwnTwoFactorFirst".into()); }
+        accounts.policy = account::SecurityPolicy { min_password_length, require_two_factor };
+        Ok(())
+    })?;
+    let detail = if require_two_factor { "detail.securityPolicyStrict" } else { "detail.securityPolicy" };
+    audit(&state, "security_policy_changed", &admin, &format!("{detail}|{min_password_length}"));
+    Ok(())
 }
 
 fn save_preferences(state: &AdminState, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
@@ -1477,14 +1727,14 @@ fn set_appearance(state: tauri::State<'_, AdminState>, theme: String, accent: St
 
 #[tauri::command]
 fn set_auto_lock(state: tauri::State<'_, AdminState>, minutes: u64) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     if minutes > 240 { return Err("error.autoLockRange".into()); }
     save_preferences(&state, |prefs| prefs.auto_lock_minutes = minutes)
 }
 
 #[tauri::command]
 fn get_audit_events(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Result<Vec<AuditEvent>, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     Ok({
     state.data.lock().map(|data| data.audit.iter().rev().take(limit.unwrap_or(200).min(1000)).cloned().collect()).unwrap_or_default()
     })
@@ -1558,7 +1808,7 @@ fn get_active_incidents(state: tauri::State<'_, AdminState>) -> Result<Vec<Activ
 
 #[tauri::command]
 fn get_notification_settings(state: tauri::State<'_, AdminState>) -> Result<NotificationSettings, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     Ok({
     state.data.lock().map(|data| data.settings.clone()).unwrap_or_default()
     })
@@ -1566,7 +1816,7 @@ fn get_notification_settings(state: tauri::State<'_, AdminState>) -> Result<Noti
 
 #[tauri::command]
 fn save_notification_settings(state: tauri::State<'_, AdminState>, settings: NotificationSettings) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     if settings.channels.len() > channels::MAX_CHANNELS { return Err("error.tooManyChannels".into()); }
     let mut settings = settings;
     for channel in settings.channels.iter_mut() {
@@ -1596,7 +1846,7 @@ struct ChannelTestResult { id: String, provider: String, name: String, error: Op
 /// Sends a test message to every enabled channel and reports each result.
 #[tauri::command]
 async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<Vec<ChannelTestResult>, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     let targets: Vec<channels::NotificationChannel> = state.data.lock().map_err(|_| "error.settingsUnavailable".to_string())?.settings.channels.iter().filter(|channel| channel.enabled).cloned().collect();
     if targets.is_empty() { return Err("error.noWebhook".into()); }
     let lang = state.lang();
@@ -1611,7 +1861,7 @@ async fn send_test_notification(state: tauri::State<'_, AdminState>) -> Result<V
 /// Tests one channel from the setup dialog, before it is saved.
 #[tauri::command]
 async fn test_channel(state: tauri::State<'_, AdminState>, channel: channels::NotificationChannel) -> Result<(), String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     let lang = state.lang();
     tauri::async_runtime::spawn_blocking(move || channels::send(&channel, "test", &test_message(&lang, &channel))).await.map_err(|_| "error.webhookSend".to_string())?
 }
@@ -1619,7 +1869,7 @@ async fn test_channel(state: tauri::State<'_, AdminState>, channel: channels::No
 /// Telegram pairing helper: chats that recently wrote to the bot.
 #[tauri::command]
 async fn telegram_detect_chats(state: tauri::State<'_, AdminState>, token: String) -> Result<Vec<channels::TelegramChat>, String> {
-    require_auth(&state)?;
+    require_role(&state, Role::Admin)?;
     tauri::async_runtime::spawn_blocking(move || channels::telegram_recent_chats(&token)).await.map_err(|_| "error.webhookSend".to_string())?
 }
 
@@ -1890,7 +2140,10 @@ fn main() {
             let maintenance = Arc::new(Mutex::new(maintenance::load(&config_dir)));
             let tickets = Arc::new(Mutex::new(tickets::Tickets::load(&config_dir)));
             let sla = Arc::new(Mutex::new(kpi::load_sla(&config_dir)));
-            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), mobile, profiles, history, maintenance, tickets, mobile_tls: Arc::new(Mutex::new(None)), sla });
+            let migrated = account::Accounts::migrate_legacy(&config_dir, |path, bytes| write_private(path, bytes));
+            let accounts = Arc::new(Mutex::new(account::Accounts::load(&config_dir)));
+            if let (Some(username), Ok(mut data)) = (migrated, data.lock()) { push_audit(&config_dir, &mut data, "accounts_migrated", "", &username, "", "detail.accountsMigrated", now); }
+            let state = Arc::new(AdminState { token, clients, data, config_dir, clients_dirty: Arc::new(AtomicBool::new(false)), prefs, auth: Arc::new(Mutex::new(account::AuthState::default())), accounts, mobile, profiles, history, maintenance, tickets, mobile_tls: Arc::new(Mutex::new(None)), sla });
             start_receiver(state.clone()); start_mobile_tls(state.clone()); start_monitor(state.clone());
             app.manage((*state).clone());
             Ok(())
@@ -1905,7 +2158,8 @@ fn main() {
             get_maintenance, start_maintenance, end_maintenance,
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
             save_export, get_metric_aggregates, get_agent_baseline, get_kpis, get_sla, save_sla_target,
-            begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes, set_appearance
+            begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes, set_appearance,
+            list_users, create_user, set_user_role, set_user_disabled, reset_user_password, unlock_user, reset_user_2fa, delete_user, set_security_policy
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -1954,6 +2208,7 @@ mod tests {
             clients_dirty: Arc::new(AtomicBool::new(false)),
             prefs: Arc::new(Mutex::new(Preferences::default())),
             auth: Arc::new(Mutex::new(account::AuthState::default())),
+            accounts: Arc::new(Mutex::new(account::Accounts::default())),
             mobile: Arc::new(Mutex::new(MobileAccess::default())),
             profiles: Arc::new(Mutex::new(HashMap::new())),
             history: Arc::new(Mutex::new(history::History::default())),
@@ -1962,6 +2217,10 @@ mod tests {
             mobile_tls: Arc::new(Mutex::new(None)),
             sla: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn add_user(state: &AdminState, username: &str, role: Role) {
+        with_accounts(state, |accounts| { accounts.users.push(account::UserAccount::new(username, String::new(), role, 0)); Ok(()) }).unwrap();
     }
 
     #[test]
@@ -1983,19 +2242,18 @@ mod tests {
     #[test]
     fn two_factor_is_turned_on_by_a_first_valid_code() {
         let state = test_state();
-        let record = account::AdminAccount { username: "admin".into(), password_hash: account::hash_password("password123").unwrap(), created_at: 0, totp: None };
-        account::save_account(&state.config_dir, &record, write_private).unwrap();
-        assert_eq!(confirm_totp_for(&state, "123456", 0).unwrap_err(), "error.totpSetup", "no setup started");
+        add_user(&state, "admin", Role::Admin);
+        assert_eq!(confirm_totp_for(&state, "admin", "123456", 0).unwrap_err(), "error.totpSetup", "no setup started");
         let secret = totp::new_secret().unwrap();
         state.auth.lock().unwrap().pending_totp = Some(secret.clone());
         let now = 1_700_000_000;
         let key = totp::base32_decode(&secret).unwrap();
         let wrong = format!("{:06}", totp::code_at(&key, now / totp::STEP_SECS + 10));
-        assert_eq!(confirm_totp_for(&state, &wrong, now).unwrap_err(), "error.totpInvalid");
+        assert_eq!(confirm_totp_for(&state, "admin", &wrong, now).unwrap_err(), "error.totpInvalid");
         let right = format!("{:06}", totp::code_at(&key, now / totp::STEP_SECS));
-        let codes = confirm_totp_for(&state, &right, now).unwrap();
+        let codes = confirm_totp_for(&state, "admin", &right, now).unwrap();
         assert_eq!(codes.len(), 10);
-        let saved = account::load_account(&state.config_dir).unwrap().totp.unwrap();
+        let saved = account::Accounts::load(&state.config_dir).find("admin").unwrap().totp.clone().unwrap();
         assert_eq!((saved.secret, saved.last_step, saved.recovery_hashes.len()), (secret, now / totp::STEP_SECS, 10));
         assert!(state.auth.lock().unwrap().pending_totp.is_none());
     }
@@ -2341,6 +2599,7 @@ mod tests {
     #[test]
     fn session_required_and_auto_lock() {
         let state = test_state();
+        add_user(&state, "admin", Role::Admin);
         assert_eq!(require_auth(&state), Err("auth.required".to_string()));
         state.auth.lock().unwrap().record_success("admin", now_secs());
         assert!(require_auth(&state).is_ok());
@@ -2353,6 +2612,56 @@ mod tests {
         state.prefs.lock().unwrap().auto_lock_minutes = 0;
         state.auth.lock().unwrap().record_success("admin", now_secs() - 10 * 3600);
         assert!(require_auth(&state).is_ok());
+    }
+
+    #[test]
+    fn roles_limit_commands_and_changes_apply_at_once() {
+        let state = test_state();
+        add_user(&state, "boss", Role::Admin);
+        add_user(&state, "tech", Role::Technician);
+        add_user(&state, "guest", Role::Viewer);
+        let sign_in = |name: &str| state.auth.lock().unwrap().record_success(name, now_secs());
+        sign_in("guest");
+        assert_eq!(require_role(&state, Role::Viewer), Ok("guest".into()));
+        assert_eq!(require_role(&state, Role::Technician), Err("error.forbidden".into()));
+        sign_in("tech");
+        assert!(require_role(&state, Role::Technician).is_ok());
+        assert_eq!(require_role(&state, Role::Admin), Err("error.forbidden".into()));
+        // Promoted while signed in: the next command already sees the new role.
+        change_user(&state, "tech", |user| { user.role = Role::Admin; Ok(()) }).unwrap();
+        assert!(require_role(&state, Role::Admin).is_ok());
+        // Disabled while signed in: the session ends.
+        change_user(&state, "tech", |user| { user.disabled = true; Ok(()) }).unwrap();
+        assert_eq!(require_role(&state, Role::Viewer), Err("auth.required".into()));
+        assert!(state.auth.lock().unwrap().session.is_none());
+    }
+
+    #[test]
+    fn a_temporary_password_or_missing_two_factor_blocks_everything_else() {
+        let state = test_state();
+        add_user(&state, "boss", Role::Admin);
+        add_user(&state, "tech", Role::Technician);
+        change_user(&state, "tech", |user| { user.must_change_password = true; Ok(()) }).unwrap();
+        state.auth.lock().unwrap().record_success("tech", now_secs());
+        assert_eq!(require_role(&state, Role::Viewer), Err("auth.mustChangePassword".into()));
+        assert_eq!(check_session(&state), Ok(("tech".into(), Role::Technician)), "changing the password stays possible");
+        change_user(&state, "tech", |user| { user.must_change_password = false; Ok(()) }).unwrap();
+        assert!(require_role(&state, Role::Viewer).is_ok());
+        with_accounts(&state, |accounts| { accounts.policy.require_two_factor = true; Ok(()) }).unwrap();
+        assert_eq!(require_role(&state, Role::Viewer), Err("auth.twoFactorRequired".into()));
+    }
+
+    #[test]
+    fn there_is_always_an_active_administrator() {
+        let state = test_state();
+        add_user(&state, "boss", Role::Admin);
+        add_user(&state, "tech", Role::Technician);
+        assert_eq!(change_user(&state, "boss", |user| { user.role = Role::Viewer; Ok(()) }), Err("error.lastAdmin".into()));
+        assert_eq!(change_user(&state, "boss", |user| { user.disabled = true; Ok(()) }), Err("error.lastAdmin".into()));
+        assert_eq!(state.accounts.lock().unwrap().find("boss").unwrap().role, Role::Admin, "a refused change is not kept");
+        change_user(&state, "tech", |user| { user.role = Role::Admin; Ok(()) }).unwrap();
+        assert!(change_user(&state, "boss", |user| { user.role = Role::Viewer; Ok(()) }).is_ok());
+        assert_eq!(account::Accounts::load(&state.config_dir).find("boss").unwrap().role, Role::Viewer, "saved");
     }
 
     #[test]
