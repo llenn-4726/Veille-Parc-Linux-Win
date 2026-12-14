@@ -161,9 +161,34 @@
         </section>
 
         <section class="view" id="view-audit">
-          <div class="view-intro"><div><h2 data-i18n="audit.title"></h2><p data-i18n="audit.subtitle"></p></div><button class="secondary-button" id="refreshAudit" type="button" data-i18n="audit.refresh"></button></div>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="audit.date"></th><th data-i18n="audit.event"></th><th data-i18n="audit.source"></th><th data-i18n="audit.ip"></th><th data-i18n="audit.detail"></th></tr></thead><tbody id="auditRows"><tr><td colspan="5" class="table-empty" data-i18n="audit.loading"></td></tr></tbody></table></div>
-          <p class="retention-note" data-i18n="audit.retention"></p>
+          <div class="view-intro"><div><h2 data-i18n="audit.title"></h2><p data-i18n="audit.subtitle"></p></div>
+            <div class="list-controls">
+              <button class="secondary-button" id="exportAudit" type="button" data-i18n="audit.export"></button>
+              <button class="secondary-button" id="refreshAudit" type="button" data-i18n="audit.refresh"></button>
+            </div>
+          </div>
+          <div class="audit-filters">
+            <select id="auditPeriod" class="language-select period-select" data-i18n-aria="audit.period">
+              <option value="1" data-i18n="audit.period1"></option><option value="7" data-i18n="audit.period7" selected></option>
+              <option value="30" data-i18n="audit.period30"></option><option value="90" data-i18n="audit.period90"></option><option value="0" data-i18n="audit.periodAll"></option>
+            </select>
+            <select id="auditCategory" class="language-select period-select" data-i18n-aria="audit.category">
+              <option value="all" data-i18n="audit.category.all"></option><option value="security" data-i18n="audit.category.security"></option>
+              <option value="devices" data-i18n="audit.category.devices"></option><option value="alerts" data-i18n="audit.category.alerts"></option>
+              <option value="tickets" data-i18n="audit.category.tickets"></option><option value="system" data-i18n="audit.category.system"></option>
+            </select>
+            <input id="auditSearch" class="search-input" type="search" data-i18n-placeholder="audit.search" data-i18n-aria="audit.search" />
+            <span id="auditCount" class="audit-count" role="status"></span>
+          </div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th data-i18n="audit.date"></th><th data-i18n="audit.event"></th><th data-i18n="audit.user"></th><th data-i18n="audit.source"></th><th data-i18n="audit.ip"></th><th data-i18n="audit.detail"></th></tr></thead><tbody id="auditRows"><tr><td colspan="6" class="table-empty" data-i18n="audit.loading"></td></tr></tbody></table></div>
+          <div class="retention-row">
+            <label class="setting-field"><span data-i18n="audit.retentionLabel"></span>
+              <select id="auditRetention">
+                <option value="30" data-i18n="audit.days30"></option><option value="90" data-i18n="audit.days90"></option><option value="180" data-i18n="audit.days180"></option>
+                <option value="365" data-i18n="audit.days365"></option><option value="730" data-i18n="audit.days730"></option>
+              </select></label>
+            <p id="auditRetentionNote" class="retention-note"></p>
+          </div>
         </section>
 
         <section class="view" id="view-performance">
@@ -303,6 +328,28 @@
               <div class="settings-actions"><button class="secondary-button" type="submit" data-i18n="policy.save"></button></div>
             </form>
             <p id="usersStatus" class="channel-status" role="status"></p>
+          </div>
+          <div class="settings-card backup-card needs-admin gate-hide">
+            <h3 data-i18n="backup.title"></h3>
+            <p class="settings-help" data-i18n="backup.help"></p>
+            <form id="backupForm" autocomplete="off">
+              <div class="settings-grid">
+                <label class="setting-field"><span data-i18n="backup.password"></span><input id="backupPassword" type="password" autocomplete="new-password" required /></label>
+                <label class="setting-field"><span data-i18n="backup.confirm"></span><input id="backupConfirm" type="password" autocomplete="new-password" required /></label>
+              </div>
+              <div class="settings-actions"><button class="primary-button" type="submit" data-i18n="backup.create"></button></div>
+            </form>
+            <h3 data-i18n="backup.restoreTitle"></h3>
+            <p class="settings-help" data-i18n="backup.restoreHelp"></p>
+            <form id="restoreForm" autocomplete="off">
+              <div class="settings-grid">
+                <label class="setting-field"><span data-i18n="backup.file"></span><input id="restoreFile" type="file" accept=".vpbackup" required /></label>
+                <label class="setting-field"><span data-i18n="backup.password"></span><input id="restorePassword" type="password" autocomplete="off" required /></label>
+                <label class="setting-field"><span data-i18n="backup.currentPassword"></span><input id="restoreCurrent" type="password" autocomplete="current-password" required /></label>
+              </div>
+              <div class="settings-actions"><button class="secondary-button danger-button" type="submit" data-i18n="backup.restore"></button></div>
+            </form>
+            <p id="backupStatus" class="channel-status" role="status"></p>
           </div>
         </section>
         <footer data-i18n="footer"></footer>

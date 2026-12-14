@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod backup;
 mod channels;
 mod history;
 mod inventory;
@@ -27,7 +28,11 @@ use tauri::Manager;
 const OFFLINE_AFTER_SECS: u64 = 15;
 const RAW_RETENTION_SECS: u64 = 24 * 60 * 60;
 const AGGREGATE_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
-const AUDIT_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
+/// Default number of days the activity log is kept (30 to 730, set in Settings).
+const DEFAULT_AUDIT_RETENTION_DAYS: u64 = 90;
+const DAY_SECS: u64 = 24 * 60 * 60;
+/// Most events returned by one activity log query (display or CSV export).
+const MAX_AUDIT_QUERY: usize = 100_000;
 const MAX_MEMORY_SAMPLES: usize = 100_000;
 const MAX_AUDIT_EVENTS: usize = 10_000;
 const BUCKET_SECS: u64 = 15 * 60;
@@ -102,6 +107,9 @@ struct AuditEvent {
     device_name: String,
     source_ip: String,
     details: String,
+    /// Account that made the change, for actions taken in the console.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    user: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -261,10 +269,12 @@ struct Preferences {
     theme: String,
     /// Accent colour of the interface, one of ACCENTS.
     accent: String,
+    /// Days the activity log is kept (30 to 730).
+    audit_retention_days: u64,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Self { language: "en".into(), auto_lock_minutes: 15, theme: "system".into(), accent: "green".into() } }
+    fn default() -> Self { Self { language: "en".into(), auto_lock_minutes: 15, theme: "system".into(), accent: "green".into(), audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS } }
 }
 
 const THEMES: [&str; 3] = ["system", "light", "dark"];
@@ -277,6 +287,7 @@ fn load_preferences(config_dir: &Path) -> Preferences {
     if prefs.language != "fr" { prefs.language = "en".into(); }
     if !THEMES.contains(&prefs.theme.as_str()) { prefs.theme = "system".into(); }
     if !ACCENTS.contains(&prefs.accent.as_str()) { prefs.accent = "green".into(); }
+    prefs.audit_retention_days = prefs.audit_retention_days.clamp(30, 730);
     prefs
 }
 
@@ -442,7 +453,7 @@ fn check_session(state: &AdminState) -> Result<(String, Role), String> {
     if expired {
         auth.session = None;
         drop(auth);
-        if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "admin_auto_locked", "", &username, "", "detail.autoLocked", now); }
+        if let Ok(mut data) = state.data.lock() { push_audit_by(&state.config_dir, &mut data, &username, "admin_auto_locked", "", "", "", "detail.autoLocked", now); }
         return Err("auth.required".into());
     }
     drop(auth);
@@ -574,9 +585,14 @@ fn quantile<T: Ord + Copy>(values: &[T], percentile: usize) -> Option<T> {
 }
 
 fn push_audit(config_dir: &Path, data: &mut RuntimeData, event_type: &str, device_id: &str, device_name: &str, source_ip: &str, details: &str, timestamp: u64) {
+    push_audit_by(config_dir, data, "", event_type, device_id, device_name, source_ip, details, timestamp);
+}
+
+/// Logs an action with the account that made it.
+fn push_audit_by(config_dir: &Path, data: &mut RuntimeData, user: &str, event_type: &str, device_id: &str, device_name: &str, source_ip: &str, details: &str, timestamp: u64) {
     let event = AuditEvent {
         id: uuid::Uuid::new_v4().simple().to_string(), timestamp, event_type: event_type.into(),
-        device_id: device_id.into(), device_name: device_name.into(), source_ip: source_ip.into(), details: details.into(),
+        device_id: device_id.into(), device_name: device_name.into(), source_ip: source_ip.into(), details: details.into(), user: user.into(),
     };
     data.audit.push_back(event.clone());
     while data.audit.len() > MAX_AUDIT_EVENTS { data.audit.pop_front(); }
@@ -639,11 +655,15 @@ fn add_request_metric(config_dir: &Path, data: &mut RuntimeData, timestamp: u64,
     while data.requests.front().is_some_and(|item| item.timestamp + 300 < timestamp) { data.requests.pop_front(); }
 }
 
-fn load_runtime(config_dir: &Path, now: u64) -> RuntimeData {
+fn load_runtime(config_dir: &Path, now: u64, audit_retention_days: u64) -> RuntimeData {
     let mut audit = VecDeque::new();
-    let first_audit_day = utc_day(now.saturating_sub(AUDIT_RETENTION_SECS));
-    for day in first_audit_day..=utc_day(now) {
-        audit.extend(read_jsonl::<AuditEvent>(&config_dir.join(format!("audit-{day}.jsonl"))).into_iter().filter(|event| event.timestamp.saturating_add(AUDIT_RETENTION_SECS) >= now));
+    let retention = audit_retention_days * DAY_SECS;
+    // Only the most recent events are kept in memory; queries read the daily files.
+    for day in (utc_day(now.saturating_sub(retention))..=utc_day(now)).rev() {
+        let mut events = read_jsonl::<AuditEvent>(&config_dir.join(format!("audit-{day}.jsonl")));
+        events.retain(|event| event.timestamp.saturating_add(retention) >= now);
+        for event in events.into_iter().rev() { audit.push_front(event); }
+        if audit.len() >= MAX_AUDIT_EVENTS { break; }
     }
     while audit.len() > MAX_AUDIT_EVENTS { audit.pop_front(); }
     let mut samples = VecDeque::new();
@@ -821,6 +841,7 @@ fn evaluate_receiver_performance(state: &AdminState, timestamp: u64) {
 }
 
 fn maintenance(state: &AdminState, now: u64) {
+    let audit_retention_days = state.prefs.lock().map(|prefs| prefs.audit_retention_days).unwrap_or(DEFAULT_AUDIT_RETENTION_DAYS);
     let mut disconnected = Vec::new();
     let mut completed_requests = Vec::new();
     if let Ok(mut clients) = state.clients.lock() {
@@ -850,7 +871,7 @@ fn maintenance(state: &AdminState, now: u64) {
         if !expired.is_empty() { let _ = maintenance::save(&state.config_dir, &windows, |path, bytes| write_private(path, bytes)); }
         expired
     }).unwrap_or_default();
-    for (id, window) in expired { maintenance_ended(state, &id, &window.host_name, "detail.maintenanceExpired", now); }
+    for (id, window) in expired { maintenance_ended(state, "", &id, &window.host_name, "detail.maintenanceExpired", now); }
 
     let mut completed = Vec::new();
     if let Ok(mut data) = state.data.lock() {
@@ -862,7 +883,7 @@ fn maintenance(state: &AdminState, now: u64) {
         data.aggregates.retain(|item| item.bucket_start.saturating_add(AGGREGATE_RETENTION_SECS) >= now);
         data.requests.retain(|item| item.timestamp.saturating_add(RAW_RETENTION_SECS) >= now);
         data.server_aggregates.retain(|item| item.bucket_start.saturating_add(AGGREGATE_RETENTION_SECS) >= now);
-        data.audit.retain(|event| event.timestamp.saturating_add(AUDIT_RETENTION_SECS) >= now);
+        data.audit.retain(|event| event.timestamp.saturating_add(audit_retention_days * DAY_SECS) >= now);
         data.auth_failures.retain(|_, (window_start, _)| now.saturating_sub(*window_start) <= 60);
         data.last_maintenance = now;
     }
@@ -875,7 +896,7 @@ fn maintenance(state: &AdminState, now: u64) {
             let name = entry.file_name().to_string_lossy().into_owned();
             let keep_days = if name.starts_with("performance-aggregate-") || name.starts_with("request-aggregate-") { 31 }
                 else if name.starts_with("performance-") || name.starts_with("request-performance-") { 2 }
-                else if name.starts_with("audit-") { 91 }
+                else if name.starts_with("audit-") { audit_retention_days + 1 }
                 else { continue; };
             let day = name.strip_suffix(".jsonl").and_then(|stem| stem.rsplit('-').next()).and_then(|value| value.parse::<u64>().ok());
             if let Some(day) = day {
@@ -927,7 +948,8 @@ fn save_device_profile(state: tauri::State<'_, AdminState>, device_id: String, h
         inventory::save(&state.config_dir, &profiles, |path, bytes| write_private(path, bytes))?;
     }
     let host: String = host_name.chars().take(100).collect();
-    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "inventory_updated", &device_id, &host, "", "detail.inventoryUpdated", now_secs()); }
+    let user = admin_name(&state);
+    if let Ok(mut data) = state.data.lock() { push_audit_by(&state.config_dir, &mut data, &user, "inventory_updated", &device_id, &host, "", "detail.inventoryUpdated", now_secs()); }
     Ok(profile)
 }
 
@@ -992,7 +1014,8 @@ fn get_incident_history(state: tauri::State<'_, AdminState>, days: Option<u64>) 
 /// and no new outage or performance alert is raised until the window ends.
 fn start_maintenance_for(state: &AdminState, device_id: &str, host_name: &str, minutes: u64, reason: &str, now: u64) -> Result<maintenance::Window, String> {
     if device_id.trim().is_empty() || device_id.len() > 128 { return Err("error.clientGone".into()); }
-    let window = maintenance::new_window(host_name, minutes, reason, &admin_name(state), now)?;
+    let user = admin_name(state);
+    let window = maintenance::new_window(host_name, minutes, reason, &user, now)?;
     {
         let mut windows = state.maintenance.lock().map_err(|_| "error.settingsSave".to_string())?;
         windows.insert(device_id.to_owned(), window.clone());
@@ -1002,14 +1025,15 @@ fn start_maintenance_for(state: &AdminState, device_id: &str, host_name: &str, m
     if let Ok(mut data) = state.data.lock() {
         data.incidents.retain(|_, incident| incident.device_id != device_id);
         let detail = if minutes == 0 { "detail.maintenanceOpenEnded".to_string() } else { format!("detail.maintenanceMinutes|{minutes}") };
-        push_audit(&state.config_dir, &mut data, "maintenance_started", device_id, &window.host_name, "", &detail, now);
+        push_audit_by(&state.config_dir, &mut data, &user, "maintenance_started", device_id, &window.host_name, "", &detail, now);
     }
     Ok(window)
 }
 
 /// After maintenance, a device that is still offline is an outage again, starting now.
-fn maintenance_ended(state: &AdminState, device_id: &str, host_name: &str, detail: &str, now: u64) {
-    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "maintenance_ended", device_id, host_name, "", detail, now); }
+/// `user` is empty when the planned end time is reached.
+fn maintenance_ended(state: &AdminState, user: &str, device_id: &str, host_name: &str, detail: &str, now: u64) {
+    if let Ok(mut data) = state.data.lock() { push_audit_by(&state.config_dir, &mut data, user, "maintenance_ended", device_id, host_name, "", detail, now); }
     let offline = state.clients.lock().ok().and_then(|clients| clients.get(device_id).map(|client| (!client.online, client.metrics.host_name.clone())));
     if let Some((true, host)) = offline {
         state.with_history(|history| history.open(&format!("offline:{device_id}"), "offline", device_id, &host, "offline", 0.0, 0.0, "", now));
@@ -1025,7 +1049,7 @@ fn end_maintenance_for(state: &AdminState, device_id: &str, now: u64) -> Result<
         maintenance::save(&state.config_dir, &windows, |path, bytes| write_private(path, bytes))?;
         window
     };
-    maintenance_ended(state, device_id, &window.host_name, "detail.maintenanceEndedByAdmin", now);
+    maintenance_ended(state, &admin_name(state), device_id, &window.host_name, "detail.maintenanceEndedByAdmin", now);
     Ok(())
 }
 
@@ -1056,8 +1080,9 @@ fn save_tickets(state: &AdminState, tickets: &tickets::Tickets) -> Result<(), St
 }
 
 fn ticket_audit(state: &AdminState, event_type: &str, ticket: &tickets::Ticket) {
+    let user = admin_name(state);
     if let Ok(mut data) = state.data.lock() {
-        push_audit(&state.config_dir, &mut data, event_type, &ticket.device_id, &ticket.host_name, "", &format!("detail.ticket|{}", ticket.id), now_secs());
+        push_audit_by(&state.config_dir, &mut data, &user, event_type, &ticket.device_id, &ticket.host_name, "", &format!("detail.ticket|{}", ticket.id), now_secs());
     }
 }
 
@@ -1127,23 +1152,23 @@ fn reopen_ticket(state: tauri::State<'_, AdminState>, id: u64) -> Result<tickets
 const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Export names come from the interface: letters, digits, dot, dash and underscore, ending in ".csv".
-fn valid_export_name(name: &str) -> bool {
-    let stem = name.strip_suffix(".csv").unwrap_or("");
+fn valid_file_name(name: &str, extension: &str) -> bool {
+    let stem = name.strip_suffix(extension).and_then(|rest| rest.strip_suffix('.')).unwrap_or("");
     !stem.is_empty() && stem.len() <= 80 && !stem.starts_with('.') && stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Writes the file in `dir` without replacing an existing one: "name (2).csv", "name (3).csv"…
-fn write_export(dir: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
-    if !valid_export_name(name) { return Err("error.exportName".into()); }
-    if content.len() > MAX_EXPORT_BYTES { return Err("error.exportTooLarge".into()); }
+fn valid_export_name(name: &str) -> bool { valid_file_name(name, "csv") }
+
+/// Writes the file in `dir` without replacing an existing one: "name (2).ext", "name (3).ext"…
+fn write_new_file(dir: &Path, name: &str, extension: &str, parts: &[&[u8]]) -> Result<PathBuf, String> {
+    if !valid_file_name(name, extension) { return Err("error.exportName".into()); }
     fs::create_dir_all(dir).map_err(|_| "error.exportWrite".to_string())?;
-    let stem = name.trim_end_matches(".csv");
+    let stem = &name[..name.len() - extension.len() - 1];
     for attempt in 1..1000 {
-        let path = if attempt == 1 { dir.join(name) } else { dir.join(format!("{stem} ({attempt}).csv")) };
+        let path = if attempt == 1 { dir.join(name) } else { dir.join(format!("{stem} ({attempt}).{extension}")) };
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            // UTF-8 byte order mark: spreadsheet programs then read accents correctly.
             Ok(mut file) => {
-                file.write_all(b"\xEF\xBB\xBF").and_then(|_| file.write_all(content.as_bytes())).map_err(|_| "error.exportWrite".to_string())?;
+                parts.iter().try_for_each(|part| file.write_all(part)).map_err(|_| "error.exportWrite".to_string())?;
                 return Ok(path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1153,6 +1178,13 @@ fn write_export(dir: &Path, name: &str, content: &str) -> Result<PathBuf, String
     Err("error.exportWrite".into())
 }
 
+fn write_export(dir: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
+    if !valid_export_name(name) { return Err("error.exportName".into()); }
+    if content.len() > MAX_EXPORT_BYTES { return Err("error.exportTooLarge".into()); }
+    // UTF-8 byte order mark: spreadsheet programs then read accents correctly.
+    write_new_file(dir, name, "csv", &[b"\xEF\xBB\xBF", content.as_bytes()])
+}
+
 /// Saves a CSV built by the interface in the Downloads folder and returns its full path.
 #[tauri::command]
 fn save_export(app: tauri::AppHandle, state: tauri::State<'_, AdminState>, file_name: String, content: String) -> Result<String, String> {
@@ -1160,7 +1192,8 @@ fn save_export(app: tauri::AppHandle, state: tauri::State<'_, AdminState>, file_
     let dir = app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| "error.exportWrite".to_string())?;
     let path = write_export(&dir, &file_name, &content)?;
     let shown = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, "export_saved", "", "", "", &format!("detail.export|{shown}"), now_secs()); }
+    let user = admin_name(&state);
+    if let Ok(mut data) = state.data.lock() { push_audit_by(&state.config_dir, &mut data, &user, "export_saved", "", "", "", &format!("detail.export|{shown}"), now_secs()); }
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -1264,7 +1297,7 @@ fn get_device_history(state: tauri::State<'_, AdminState>, device_id: String, mi
 
 #[tauri::command]
 fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Result<(), String> {
-    require_role(&state, Role::Admin)?;
+    let username = require_role(&state, Role::Admin)?;
     let removed = state.clients.lock().map_err(|_| "error.clientGone".to_string())?.remove(&device_id);
     let Some(client) = removed else { return Err("error.clientGone".into()); };
     state.clients_dirty.store(true, Ordering::SeqCst);
@@ -1277,7 +1310,7 @@ fn forget_client(state: tauri::State<'_, AdminState>, device_id: String) -> Resu
     if let Ok(mut data) = state.data.lock() {
         data.incidents.retain(|_, incident| incident.device_id != device_id);
         data.buckets.remove(&device_id);
-        push_audit(&state.config_dir, &mut data, "client_forgotten", &device_id, &client.metrics.host_name, &client.source_ip, "detail.forgotten", now_secs());
+        push_audit_by(&state.config_dir, &mut data, &username, "client_forgotten", &device_id, &client.metrics.host_name, &client.source_ip, "detail.forgotten", now_secs());
     }
     Ok(())
 }
@@ -1309,7 +1342,7 @@ struct AuthStatus {
 }
 
 fn audit(state: &AdminState, event_type: &str, username: &str, details: &str) {
-    if let Ok(mut data) = state.data.lock() { push_audit(&state.config_dir, &mut data, event_type, "", username, "", details, now_secs()); }
+    if let Ok(mut data) = state.data.lock() { push_audit_by(&state.config_dir, &mut data, username, event_type, "", "", "", details, now_secs()); }
 }
 
 /// Saves the accounts after a change; nothing is kept in memory if the file cannot be written.
@@ -1740,6 +1773,110 @@ fn get_audit_events(state: tauri::State<'_, AdminState>, limit: Option<usize>) -
     })
 }
 
+// ---------- Activity log queries and retention ----------
+
+/// Group of an event type, for the activity log filter.
+fn audit_category(event_type: &str) -> &'static str {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| event_type.starts_with(prefix));
+    if starts(&["ticket_", "sla_"]) { "tickets" }
+    else if starts(&["client_", "inventory_", "maintenance_"]) || event_type == "mobile_connected" { "devices" }
+    else if starts(&["performance_", "notification_"]) { "alerts" }
+    else if starts(&["admin_", "user_", "account", "security_", "pairing_", "mobile_"]) { "security" }
+    else { "system" }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AuditQuery { from: Option<u64>, to: Option<u64>, category: Option<String> }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditPage { events: Vec<AuditEvent>, truncated: bool, retention_days: u64 }
+
+/// Reads the daily activity log files between two times, newest first.
+fn read_audit(config_dir: &Path, from: u64, to: u64, category: Option<&str>, limit: usize) -> (Vec<AuditEvent>, bool) {
+    let mut events = Vec::new();
+    if from > to { return (events, false); }
+    for day in (utc_day(from)..=utc_day(to)).rev() {
+        let mut day_events = read_jsonl::<AuditEvent>(&config_dir.join(format!("audit-{day}.jsonl")));
+        day_events.retain(|event| event.timestamp >= from && event.timestamp <= to && category.is_none_or(|wanted| audit_category(&event.event_type) == wanted));
+        day_events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        events.extend(day_events);
+        if events.len() > limit { events.truncate(limit); return (events, true); }
+    }
+    (events, false)
+}
+
+/// Events of a period and category, for the activity log view and its CSV export.
+#[tauri::command]
+async fn get_audit_log(state: tauri::State<'_, AdminState>, query: AuditQuery) -> Result<AuditPage, String> {
+    require_role(&state, Role::Admin)?;
+    let now = now_secs();
+    let retention_days = state.prefs.lock().map(|prefs| prefs.audit_retention_days).unwrap_or(DEFAULT_AUDIT_RETENTION_DAYS);
+    let from = query.from.unwrap_or(0).max(now.saturating_sub(retention_days * DAY_SECS));
+    let to = query.to.unwrap_or(now).min(now);
+    let category = query.category.filter(|value| !value.is_empty() && value != "all");
+    let dir = state.config_dir.clone();
+    let (events, truncated) = tauri::async_runtime::spawn_blocking(move || read_audit(&dir, from, to, category.as_deref(), MAX_AUDIT_QUERY)).await.map_err(|_| "error.auditRead".to_string())?;
+    Ok(AuditPage { events, truncated, retention_days })
+}
+
+/// Days the activity log is kept (30 to 730). Older daily files are deleted by the next cleanup.
+#[tauri::command]
+fn set_audit_retention(state: tauri::State<'_, AdminState>, days: u64) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if !(30..=730).contains(&days) { return Err("error.retentionRange".into()); }
+    save_preferences(&state, |prefs| prefs.audit_retention_days = days)?;
+    audit(&state, "audit_retention_changed", &admin, &format!("detail.auditRetention|{days}"));
+    Ok(())
+}
+
+// ---------- Encrypted backup ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupSaved { path: String, files: usize }
+
+/// Saves an encrypted backup in the Downloads folder. The password is not kept anywhere.
+#[tauri::command]
+async fn create_backup(app: tauri::AppHandle, state: tauri::State<'_, AdminState>, file_name: String, password: String) -> Result<BackupSaved, String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if !valid_file_name(&file_name, backup::EXTENSION) { return Err("error.exportName".into()); }
+    let policy = state.accounts.lock().map(|accounts| accounts.policy.clone()).unwrap_or_default();
+    account::validate_password(&password, &policy, "")?;
+    let dir = app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| "error.exportWrite".to_string())?;
+    let config_dir = state.config_dir.clone();
+    let (path, files) = tauri::async_runtime::spawn_blocking(move || {
+        let files = backup::collect(&config_dir);
+        let count = files.len();
+        let archive = backup::Archive { format: backup::FORMAT, created_at: now_secs(), app_version: env!("CARGO_PKG_VERSION").into(), files };
+        let sealed = backup::seal(&archive, &password)?;
+        write_new_file(&dir, &file_name, backup::EXTENSION, &[&sealed]).map(|path| (path, count))
+    }).await.map_err(|_| "error.backupFailed".to_string())??;
+    let shown = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    audit(&state, "backup_created", &admin, &format!("detail.backupCreated|{shown}"));
+    Ok(BackupSaved { path: path.to_string_lossy().into_owned(), files })
+}
+
+/// Checks a backup and its password, then restarts the console, which puts the restored files
+/// in place at start. Needs the password of the signed-in administrator too.
+#[tauri::command]
+async fn restore_backup(app: tauri::AppHandle, state: tauri::State<'_, AdminState>, data: Vec<u8>, password: String, current_password: String) -> Result<(), String> {
+    let admin = require_role(&state, Role::Admin)?;
+    if data.len() > backup::MAX_BACKUP_BYTES + 1024 { return Err("error.backupTooLarge".into()); }
+    let hash = current_user(&state, &admin)?.password_hash;
+    let password_ok = tauri::async_runtime::spawn_blocking(move || account::verify_password(&current_password, &hash)).await.unwrap_or(false);
+    if !password_ok { audit(&state, "admin_login_failed", &admin, "detail.restoreRejected"); return Err("error.wrongPassword".into()); }
+    let archive = tauri::async_runtime::spawn_blocking(move || backup::open(&data, &password)).await.map_err(|_| "error.backupFailed".to_string())??;
+    // A backup must leave someone able to sign in.
+    let accounts: account::Accounts = archive.files.get(account::ACCOUNTS_FILE).and_then(|text| serde_json::from_str(text).ok()).ok_or_else(|| "error.backupFormat".to_string())?;
+    if accounts.active_admins() == 0 { return Err("error.backupFormat".into()); }
+    backup::stage(&state.config_dir, &archive, &admin, |path, bytes| write_private(path, bytes))?;
+    audit(&state, "backup_restore_started", &admin, &format!("detail.backupRestoreStarted|{}", archive.files.len()));
+    thread::spawn(move || { thread::sleep(Duration::from_millis(1500)); app.restart(); });
+    Ok(())
+}
+
 #[tauri::command]
 fn get_performance_history(state: tauri::State<'_, AdminState>, limit: Option<usize>) -> Result<Vec<PerformanceAggregate>, String> {
     require_auth(&state)?;
@@ -2132,7 +2269,10 @@ fn main() {
             };
             let now = now_secs();
             let clients = Arc::new(Mutex::new(load_clients(&config_dir)));
-            let data = Arc::new(Mutex::new(load_runtime(&config_dir, now)));
+            let restored = backup::apply_pending(&config_dir, now);
+            let audit_days = load_preferences(&config_dir).audit_retention_days;
+            let data = Arc::new(Mutex::new(load_runtime(&config_dir, now, audit_days)));
+            if let (Some((count, user)), Ok(mut data)) = (restored, data.lock()) { push_audit_by(&config_dir, &mut data, &user, "backup_restored", "", "", "", &format!("detail.backupRestored|{count}"), now); }
             let prefs = Arc::new(Mutex::new(load_preferences(&config_dir)));
             let mobile = Arc::new(Mutex::new(load_mobile_access(&config_dir)));
             let profiles = Arc::new(Mutex::new(inventory::load(&config_dir)));
@@ -2159,7 +2299,8 @@ fn main() {
             get_tickets, create_ticket, update_ticket, close_ticket, reopen_ticket,
             save_export, get_metric_aggregates, get_agent_baseline, get_kpis, get_sla, save_sla_target,
             begin_totp_setup, confirm_totp_setup, disable_totp, regenerate_recovery_codes, set_appearance,
-            list_users, create_user, set_user_role, set_user_disabled, reset_user_password, unlock_user, reset_user_2fa, delete_user, set_security_policy
+            list_users, create_user, set_user_role, set_user_disabled, reset_user_password, unlock_user, reset_user_2fa, delete_user, set_security_policy,
+            get_audit_log, set_audit_retention, create_backup, restore_backup
         ])
         .run(tauri::generate_context!())
         .expect("Impossible de démarrer Veille-Parc");
@@ -2203,7 +2344,7 @@ mod tests {
         Arc::new(AdminState {
             token: "0123456789abcdef0123456789abcdef".into(),
             clients: Arc::new(Mutex::new(HashMap::new())),
-            data: Arc::new(Mutex::new(load_runtime(&dir, now_secs()))),
+            data: Arc::new(Mutex::new(load_runtime(&dir, now_secs(), DEFAULT_AUDIT_RETENTION_DAYS))),
             config_dir: dir,
             clients_dirty: Arc::new(AtomicBool::new(false)),
             prefs: Arc::new(Mutex::new(Preferences::default())),
@@ -2233,9 +2374,9 @@ mod tests {
         fs::write(dir.join(PREFERENCES_FILE), r#"{"theme":"neon","accent":"url(x)"}"#).unwrap();
         let prefs = load_preferences(&dir);
         assert_eq!((prefs.theme.as_str(), prefs.accent.as_str()), ("system", "green"));
-        fs::write(dir.join(PREFERENCES_FILE), r#"{"theme":"dark","accent":"teal"}"#).unwrap();
+        fs::write(dir.join(PREFERENCES_FILE), r#"{"theme":"dark","accent":"teal","auditRetentionDays":5000}"#).unwrap();
         let prefs = load_preferences(&dir);
-        assert_eq!((prefs.theme.as_str(), prefs.accent.as_str()), ("dark", "teal"));
+        assert_eq!((prefs.theme.as_str(), prefs.accent.as_str(), prefs.audit_retention_days), ("dark", "teal", 730));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2665,6 +2806,35 @@ mod tests {
     }
 
     #[test]
+    fn the_activity_log_is_read_by_period_and_category_with_its_author() {
+        let state = test_state();
+        let day = 20_000 * DAY_SECS;
+        {
+            let mut data = state.data.lock().unwrap();
+            push_audit_by(&state.config_dir, &mut data, "boss", "user_created", "", "", "", "detail.userCreated|tech · technician", day + 10);
+            push_audit(&state.config_dir, &mut data, "client_connected", "pc-1", "PC-1", "192.168.1.5", "", day + 20);
+            push_audit_by(&state.config_dir, &mut data, "tech", "ticket_opened", "pc-1", "PC-1", "", "detail.ticket|1", day + DAY_SECS + 5);
+        }
+        let (all, truncated) = read_audit(&state.config_dir, day, day + 2 * DAY_SECS, None, 100);
+        assert!(!truncated);
+        assert_eq!(all.iter().map(|event| event.event_type.as_str()).collect::<Vec<_>>(), ["ticket_opened", "client_connected", "user_created"], "newest first, across days");
+        assert_eq!((all[0].user.as_str(), all[1].user.as_str()), ("tech", ""));
+        let (security, _) = read_audit(&state.config_dir, day, day + 2 * DAY_SECS, Some("security"), 100);
+        assert_eq!(security.len(), 1);
+        let (first_day, _) = read_audit(&state.config_dir, day, day + 15, None, 100);
+        assert_eq!(first_day.len(), 1);
+        let (limited, truncated) = read_audit(&state.config_dir, day, day + 2 * DAY_SECS, None, 2);
+        assert_eq!((limited.len(), truncated), (2, true));
+        assert_eq!(audit_category("maintenance_started"), "devices");
+        assert_eq!(audit_category("backup_created"), "system");
+        assert_eq!(audit_category("admin_login_failed"), "security");
+        assert_eq!(audit_category("performance_alert"), "alerts");
+        // Events from older consoles, without an author, still load.
+        let old: AuditEvent = serde_json::from_str(r#"{"id":"a","timestamp":1,"eventType":"admin_login","deviceId":"","deviceName":"admin","sourceIp":"","details":""}"#).unwrap();
+        assert_eq!(old.user, "");
+    }
+
+    #[test]
     fn notification_language_follows_preference() {
         assert_eq!(metric_label("en", "disk"), "Disk");
         assert_eq!(metric_label("fr", "disk"), "Disque");
@@ -2676,12 +2846,12 @@ mod tests {
     fn legacy_settings_file_is_migrated() {
         let state = test_state();
         fs::write(state.config_dir.join("notifications.json"), r#"{"securityWebhook":"https://discord.com/api/webhooks/1/a","offlineWebhook":"","performanceWebhook":"https://example.com/hook","cpuThreshold":80}"#).unwrap();
-        let data = load_runtime(&state.config_dir, now_secs());
+        let data = load_runtime(&state.config_dir, now_secs(), DEFAULT_AUDIT_RETENTION_DAYS);
         assert_eq!(data.settings.channels.len(), 2);
         assert_eq!(data.settings.cpu_threshold, 80);
         let saved = fs::read_to_string(state.config_dir.join("notifications.json")).unwrap();
         assert!(saved.contains("\"channels\"") && !saved.contains("securityWebhook"), "{saved}");
         // A second load must not duplicate the channels.
-        assert_eq!(load_runtime(&state.config_dir, now_secs()).settings.channels.len(), 2);
+        assert_eq!(load_runtime(&state.config_dir, now_secs(), DEFAULT_AUDIT_RETENTION_DAYS).settings.channels.len(), 2);
     }
 }

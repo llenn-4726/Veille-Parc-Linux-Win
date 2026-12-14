@@ -8,6 +8,8 @@ import { setupTwoFactor } from './two-factor.js';
 import { setupTickets } from './tickets.js';
 import { setupKpi } from './kpi.js';
 import { setupUsers } from './users.js';
+import { setupAudit } from './audit.js';
+import { setupBackup } from './backup.js';
 import { setupExport, csvDate } from './csv-export.js';
 import { setupChannels } from './channels.js';
 import { t, setLanguage, getLanguage, languages, locale, translateMessage, translateDetail, applyTranslations } from './i18n.js';
@@ -75,7 +77,7 @@ async function changeLanguage(code) {
 function refreshDynamicText() {
   $('#pageTitle').textContent = t(titles[currentView] || titles.overview);
   if (!auth.authenticated) renderAuth();
-  else { applyRole(); usersUi.render(); inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); kpiUi.render(); }
+  else { applyRole(); usersUi.render(); inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); auditUi.render(); if (currentView === 'performance') refreshPerformance(); kpiUi.render(); }
 }
 
 // ---------- Admin account ----------
@@ -368,16 +370,6 @@ async function forgetClient(deviceId) {
 
 // ---------- Activity log and performance ----------
 
-async function refreshAudit() {
-  try {
-    const events = await call('get_audit_events', { limit: 500 });
-    $('#auditRows').innerHTML = events.length ? events.map((event) => {
-      const danger = /failed|anomaly/.test(event.eventType);
-      const label = t(`event.${event.eventType}`);
-      return `<tr><td>${escapeHtml(localDate(event.timestamp))}</td><td><span class="event-pill ${danger ? 'event-danger' : ''}">${escapeHtml(label.startsWith('event.') ? event.eventType : label)}</span></td><td>${escapeHtml(event.deviceName || event.deviceId || '—')}</td><td>${escapeHtml(event.sourceIp || '—')}</td><td>${escapeHtml(translateDetail(event.details))}</td></tr>`;
-    }).join('') : `<tr><td colspan="5" class="table-empty">${t('audit.empty')}</td></tr>`;
-  } catch (error) { $('#auditRows').innerHTML = `<tr><td colspan="5" class="table-empty">${escapeHtml(t('audit.unavailable', { error: errorText(error) }))}</td></tr>`; }
-}
 async function refreshPerformance() {
   try {
     const [result, history, serverHistory, recentRequests] = await Promise.all([call('get_performance_overview'), call('get_performance_history', { limit: 200 }), call('get_server_performance_history', { limit: 200 }), call('get_recent_requests', { limit: 100 })]);
@@ -406,6 +398,8 @@ const agents = setupAgents({ call, escapeHtml });
 const appearance = setupAppearance({ call, $, escapeHtml });
 const twoFactor = setupTwoFactor({ call, $, escapeHtml, getAuth: () => auth, refreshAuth: async () => { await refreshAuth(); twoFactor.render(); } });
 const usersUi = setupUsers({ call, $, escapeHtml, toast, getAuth: () => auth });
+const auditUi = setupAudit({ call, $, escapeHtml, exporter, toast });
+setupBackup({ call, $ });
 let notificationSettings = null;
 const channelsUi = setupChannels({
   call,
@@ -501,7 +495,7 @@ function showView(name) {
   document.querySelectorAll('.view').forEach((view) => view.classList.toggle('active', view.id === `view-${currentView}`));
   document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === currentView));
   $('#pageTitle').textContent = t(titles[currentView]);
-  if (currentView === 'audit') refreshAudit();
+  if (currentView === 'audit') auditUi.refresh();
   if (currentView === 'performance') refreshPerformance();
   if (currentView === 'notifications') loadNotificationSettings();
   if (currentView === 'pairing') loadToken();
@@ -555,7 +549,6 @@ $('#lockForm').addEventListener('submit', saveAutoLock);
 $('#passwordForm').addEventListener('submit', changePassword);
 $('#settingsForm').addEventListener('submit', saveNotificationSettings);
 $('#testNotifications').addEventListener('click', testNotifications);
-$('#refreshAudit').addEventListener('click', refreshAudit);
 $('#refreshPerformance').addEventListener('click', refreshPerformance);
 ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart'].forEach((type) => document.addEventListener(type, reportActivity, { passive: true }));
 
@@ -570,7 +563,6 @@ setInterval(refreshLocal, 4000);
 setInterval(refreshClients, 4000);
 setInterval(() => {
   if (!ready()) return;
-  if (currentView === 'audit') refreshAudit();
   if (currentView === 'performance') refreshPerformance();
   incidentsUi.refresh();
   ticketsUi.load();
