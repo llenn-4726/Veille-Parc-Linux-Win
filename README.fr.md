@@ -69,6 +69,20 @@ L'application lit le nom du PC, le système d'exploitation, l'occupation CPU/RAM
 - **Mode maintenance :** dans un PC développé, **Mettre en maintenance** suspend ses alertes de panne et de performance pendant 1 heure, 4 heures, 8 heures, 1 jour, 1 semaine ou jusqu'à ce que tu la termines, avec un motif facultatif. Pendant la maintenance, le PC ne déclenche aucune alerte, n'envoie aucune notification et n'ajoute rien à l'historique des incidents ; son état affiche **Maintenance**. La mise en maintenance clôt les incidents ouverts du PC. À la fin, les alertes reprennent toutes seules ; si le PC est encore hors ligne, une nouvelle panne commence à ce moment-là. Les maintenances sont conservées dans `maintenance.json`.
 - **Export CSV :** **Exporter en CSV** enregistre un fichier dans le dossier Téléchargements : la liste des ordinateurs (état, dernier rapport, mesures, fiche d'inventaire, incidents et temps hors ligne sur 30 jours), l'historique des incidents, les tickets, ou les métriques par tranche de 15 minutes des dernières 24 heures, 7 jours ou 30 jours (page **Performances**). Chaque export suit les filtres de la page (emplacement, recherche, période, état des tickets). Les fichiers utilisent les séparateurs de la langue de l'interface (français : `;` et virgule décimale) et commencent par une marque d'ordre des octets UTF-8 : les tableurs lisent correctement les accents. Un texte qui serait exécuté comme une formule dans un tableur est écrit comme du texte simple.
 
+## Indicateurs clés et niveaux de service
+
+**Indicateurs** présente le parc sur les 7, 30 ou 90 derniers jours, chaque chiffre comparé à la période précédente :
+
+- **Disponibilité :** part du temps des appareils sans panne.
+- **MTTR** (temps moyen de rétablissement) : durée moyenne des pannes terminées sur la période.
+- **MTBF** (temps moyen entre pannes) : temps des appareils sans panne divisé par le nombre de pannes.
+- **Incidents par semaine :** pannes et incidents de performance.
+- **Tickets ouverts** et **résolution des tickets :** délai moyen entre l'ouverture et la clôture d'un ticket.
+
+Les chiffres portent sur les appareils actuellement dans la liste. La maintenance planifiée ne déclenche pas d'incident : elle compte donc comme temps disponible.
+
+Chaque emplacement peut avoir un **niveau de service** : un objectif de disponibilité (par exemple 99,5 %) et un délai de rétablissement des pannes (par exemple 4 heures). Un emplacement respecte son niveau de service s'il atteint l'objectif et que chaque panne a été rétablie à temps. Les objectifs sont conservés dans `sla.json`, et chaque modification est inscrite au journal d'activité.
+
 ## Versions des clients
 
 Chaque client envoie son type et sa version avec ses rapports (client Linux 0.3.0 ou plus récent, client Windows 0.4.0 ou plus récent, application Android 1.1.0 ou plus récente). Un PC développé affiche son client et sa version sous **Client**. Un PC est signalé **Client obsolète** quand sa version est plus ancienne que la plus récente connue de la console ou vue dans le parc, ou quand le client est trop ancien pour envoyer sa version. Un bandeau au-dessus de la liste des ordinateurs compte les PC à mettre à jour et donne la dernière version de chaque client. La page **Performances** affiche la version du client de chaque PC, et l'export CSV des ordinateurs contient le client, sa version et s'il est à jour.

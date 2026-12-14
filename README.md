@@ -69,6 +69,20 @@ The application reads the PC name, operating system, CPU/RAM usage, disk volumes
 - **Maintenance mode:** in an expanded PC, **Start maintenance** suspends its outage and performance alerts for 1 hour, 4 hours, 8 hours, 1 day, 1 week or until you end it, with an optional reason. During maintenance the PC raises no alert, sends no notification and adds nothing to the incident history; its status shows **Maintenance**. Starting maintenance closes the PC's open incidents. When the window ends, alerts come back by themselves; if the PC is still offline, a new outage starts at that moment. Windows are kept in `maintenance.json`.
 - **CSV export:** **Export CSV** saves a file in the Downloads folder: the computer list (status, last report, metrics, inventory record, incidents and time offline over 30 days), the incident history, the tickets, or the 15-minute metrics of the last 24 hours, 7 days or 30 days (**Performance** page). Each export follows the filters of the page (location, search, period, ticket status). Files use the separators of the interface language (French: `;` and decimal comma) and start with a UTF-8 byte order mark, so spreadsheet programs read accents correctly. Text that would run as a formula in a spreadsheet is written as plain text.
 
+## Key indicators and service levels
+
+**Indicators** shows the fleet over the last 7, 30 or 90 days, each figure compared with the period just before:
+
+- **Availability:** share of device time without an outage.
+- **MTTR** (mean time to restore): average length of the outages that ended in the period.
+- **MTBF** (mean time between failures): device time without an outage divided by the number of outages.
+- **Incidents per week:** outages and performance incidents.
+- **Open tickets** and **ticket resolution:** average time between opening and closing a ticket.
+
+The figures cover the devices in the list now. Time in planned maintenance raises no incident, so it counts as available.
+
+Each location can have a **service level**: an availability target (for example 99.5 %) and a time to restore an outage (for example 4 hours). A location meets its service level when it reaches the target and every outage was restored in time. Targets are kept in `sla.json`, and every change is written to the activity log.
+
 ## Client versions
 
 Each client sends its kind and version with its reports (Linux client 0.3.0 or later, Windows client 0.4.0 or later, Android app 1.1.0 or later). An expanded PC shows its client and version under **Client**. A PC is flagged **Outdated client** when its version is older than the newest one known to the console or seen in the fleet, or when the client is too old to send its version. A notice above the computer list counts the PCs to update and gives the latest version of each client. The **Performance** page shows the client version of each PC, and the computer CSV export has the client, its version and whether it is up to date.

@@ -6,6 +6,7 @@ import { setupMaintenance } from './maintenance.js';
 import { setupAgents } from './agents.js';
 import { setupTwoFactor } from './two-factor.js';
 import { setupTickets } from './tickets.js';
+import { setupKpi } from './kpi.js';
 import { setupExport, csvDate } from './csv-export.js';
 import { setupChannels } from './channels.js';
 import { t, setLanguage, getLanguage, languages, locale, translateMessage, translateDetail, applyTranslations } from './i18n.js';
@@ -69,7 +70,7 @@ async function changeLanguage(code) {
 function refreshDynamicText() {
   $('#pageTitle').textContent = t(titles[currentView] || titles.overview);
   if (!auth.authenticated) renderAuth();
-  else { inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); }
+  else { inventory.fillFilters(); renderAccount(); render(); incidentsUi.render(); ticketsUi.render(); if (notificationSettings) channelsUi.renderList(); if (currentView === 'audit') refreshAudit(); if (currentView === 'performance') refreshPerformance(); kpiUi.render(); }
 }
 
 // ---------- Admin account ----------
@@ -367,6 +368,7 @@ async function refreshPerformance() {
 const inventory = setupInventory({ call, $, escapeHtml, onChange: () => { render(); incidentsUi.render(); ticketsUi.render(); } });
 const maintenanceUi = setupMaintenance({ call, $, escapeHtml, toast, onChange: () => { render(); incidentsUi.refresh(); } });
 const ticketsUi = setupTickets({ call, $, escapeHtml, inventory, toast, devices: () => allDevices().map((device) => ({ id: device.id, name: device.metrics.hostName })), onChange: () => { render(); incidentsUi.render(); } });
+const kpiUi = setupKpi({ call, $, escapeHtml, toast });
 const incidentsUi = setupIncidents({ call, $, escapeHtml, inventory, ticketsFor: (recordId) => ticketsUi.forIncident(recordId) });
 const exporter = setupExport({ call, toast });
 const agents = setupAgents({ call, escapeHtml });
@@ -457,7 +459,7 @@ $('#exportTickets').addEventListener('click', exportTickets);
 
 // ---------- Navigation and start-up ----------
 
-const titles = { overview: 'nav.overview', devices: 'nav.devices', alerts: 'alerts.title', tickets: 'tickets.title', pairing: 'nav.pairing', audit: 'audit.title', performance: 'nav.performance', notifications: 'nav.notifications', settings: 'nav.settings' };
+const titles = { overview: 'nav.overview', kpi: 'kpi.title', devices: 'nav.devices', alerts: 'alerts.title', tickets: 'tickets.title', pairing: 'nav.pairing', audit: 'audit.title', performance: 'nav.performance', notifications: 'nav.notifications', settings: 'nav.settings' };
 function showView(name) {
   currentView = titles[name] ? name : 'overview';
   document.querySelectorAll('.view').forEach((view) => view.classList.toggle('active', view.id === `view-${currentView}`));
@@ -469,6 +471,7 @@ function showView(name) {
   if (currentView === 'pairing') loadToken();
   if (currentView === 'alerts') incidentsUi.refresh();
   if (currentView === 'tickets') ticketsUi.load();
+  if (currentView === 'kpi') kpiUi.refresh();
 }
 function toggleDevice(id) { expanded.has(id) ? expanded.delete(id) : expanded.add(id); render(); refreshHistories().then(render); }
 
