@@ -29,6 +29,8 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # self-signed certificate generated on first start.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+# Encrypted backups (ChaCha20-Poly1305); already used by rustls.
+ring = "0.17"
 
 # Argon2 est volontairement coûteux : sans optimisation, la connexion prendrait
 # plusieurs secondes en mode développement.
